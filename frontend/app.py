@@ -120,6 +120,7 @@ class Application:
                 await self.load_dashboards()
                 await self.load()
                 self.authenticated(True)
+                notice('')
             except Exception:
                 sessionStorage.removeItem('claro_token')
                 self.authenticated(False)
@@ -128,7 +129,7 @@ class Application:
             self.authenticated(False)
             notice('')
     def authenticated(self, value):
-        show('auth', not value); show('app', value); show('logout', value)
+        show('auth', not value); show('app', value); show('logout', value); show('header-space-controls', value)
     async def do_auth(self, signup=False):
         email, password = element('email').value.strip(), element('password').value
         if not email or len(password) < 6: raise ValueError('Introduce tu correo y una contraseña de al menos 6 caracteres.')
@@ -166,7 +167,7 @@ class Application:
         show('share-area', bool(entry and entry['role'] == 'owner'))
         show('delete-dashboard', bool(entry and entry['role'] == 'owner'))
         editable = not entry or entry['role'] != 'viewer'
-        for target in ('movement-form','goal-form','percent-form','direct-income-form'):
+        for target in ('movement-form','goal-form','percent-form','direct-income-details'):
             show(target, editable)
         return entry
     async def change_dashboard(self, event):
@@ -242,6 +243,12 @@ class Application:
         income = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='ingreso'), Decimal('0'))
         expenses = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='gasto'), Decimal('0'))
         for name, value in [('balance', income-expenses),('income', income),('expenses', expenses)]: element(name).textContent=f'${value:,.2f}'
+        maximum = max(income, expenses)
+        for name, value in [('income', income), ('expense', expenses)]:
+            width = (value / maximum * 100) if maximum else Decimal('0')
+            element(name + '-bar').style.width = f'{width:.2f}%'
+            element(name + '-chart-value').textContent = f'${value:,.2f}'
+        element('comparison-chart').setAttribute('aria-label', f'Ingresos ${income:,.2f}; gastos ${expenses:,.2f}')
         self.render_budget(selected)
         self.render_goals(selected)
         shown = [m for m in selected if kind=='todos' or m['kind']==kind]
@@ -345,6 +352,7 @@ class Application:
         bucket = event.target.getAttribute('data-bucket')
         if bucket:
             element('direct-bucket').value = bucket
+            element('direct-income-details').open = True
             element('direct-income-form').scrollIntoView()
             element('direct-amount').focus()
 

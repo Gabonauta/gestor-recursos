@@ -22,3 +22,19 @@
 .spaces-content { margin-top:24px; }
 .content { grid-template-columns:minmax(0,1fr); }
 @media(max-width:600px) { .spaces-panel > summary { align-items:flex-start; } .space-summary-label { width:100%; } }
+
+.header-actions{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;justify-content:flex-end}
+.header-space-controls{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
+.header-space-controls label{margin:0;align-self:center}.header-space-controls select{width:auto;min-width:155px;margin:0}
+.header-space-controls button{white-space:normal}
+#direct-income-details{border-top:1px solid #edf0ed;margin-top:22px;padding-top:18px;max-width:680px}
+#direct-income-details summary{cursor:pointer;font-weight:700;color:#315a46}
+#direct-income-form{border:0;margin:0;padding:0}
+.comparison-panel{margin-top:22px}
+.comparison-chart{display:grid;gap:18px;margin-top:22px;max-width:850px}
+.comparison-row{display:grid;grid-template-columns:75px 1fr auto;gap:12px;align-items:center;font-size:12px;color:#52655b}
+.comparison-row strong{min-width:80px;text-align:right;color:#294d40}
+.comparison-track{height:20px;background:#edf2eb;border-radius:6px;overflow:hidden}
+.comparison-bar{height:100%;width:0;border-radius:6px}
+.income-bar{background:#6aa67a}.expense-bar{background:#da9571}
+@media(max-width:600px){header{flex-direction:column;gap:18px}.header-actions{justify-content:flex-start}.header-space-controls{align-items:stretch}.header-space-controls label{width:100%}.header-space-controls select{flex:1}.comparison-row{grid-template-columns:65px 1fr auto;gap:7px}.comparison-row strong{min-width:65px;font-size:11px}}
