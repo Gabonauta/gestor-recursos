@@ -23,6 +23,7 @@ class Movement(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     occurred_on: date
     dashboard_id: UUID | None = None
+    budget_bucket: Literal['Necesidades', 'Ahorro', 'Donaciones', 'Diversión', 'Educación', 'Inversión'] | None = None
 
 class SupabaseRepository:
     """Forward user's JWT; never use a privileged server key."""
