@@ -48,3 +48,19 @@ header{display:block;margin-bottom:32px}
 .hero{margin-top:36px}
 @media(max-width:900px){aside{display:none}main{padding-top:24px}}
 @media(max-width:600px){header{display:block}.header-top{align-items:center;gap:8px;flex-wrap:wrap}.header-actions{align-items:center;flex:1;justify-content:flex-end;gap:6px}.header-space-controls{align-items:center;gap:6px}.header-space-controls label{display:none}.header-space-controls select{min-width:90px;max-width:140px}.header-actions button{padding:10px;font-size:11px}.header-top .brand{font-size:24px}.header-top .brandmark{width:30px;height:30px}.hero{margin-top:26px}}
+
+.goal-list{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}
+.goal-card{min-width:0;background:#fbfdf9;border:1px solid #e1e9de;box-shadow:0 3px 12px rgba(41,77,64,.04)}
+.goal-card-top{display:flex;align-items:center;gap:9px;margin-bottom:5px}
+.goal-card-top .goal-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;background:#e2f1d6;color:#365b40;font-size:25px;font-weight:700;line-height:1}
+.goal-card-top .goal-card-label{color:#78917d;font-size:10px;font-weight:700;letter-spacing:1px}
+.goal-card strong{font:700 15px Manrope,sans-serif;overflow-wrap:anywhere}
+.goal-card b{margin-top:auto}
+.goal-editor{border-top:1px solid #edf0ed;padding-top:16px;margin-top:18px}
+.goal-editor summary{cursor:pointer;color:#315a46;font-weight:700;list-style:none}
+.goal-editor summary::-webkit-details-marker{display:none}
+.goal-editor summary::after{content:' ▾'}
+.goal-editor[open] summary::after{content:' ▴'}
+.goal-editor .goal-form{margin-top:18px}
+@media(max-width:900px){.goal-list{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.goal-list{grid-template-columns:1fr}}

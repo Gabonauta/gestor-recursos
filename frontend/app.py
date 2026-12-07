@@ -316,7 +316,7 @@ class Application:
             months = int(goal['duration_months'])
             monthly = (amount / months).quantize(Decimal('0.01'), rounding=ROUND_UP)
             required += monthly
-            cards.append(f"<article class='goal-card'><strong>{escape(goal['description'])}</strong><span>Meta: ${amount:,.2f} · {months} meses</span><b>${monthly:,.2f} / mes</b></article>")
+            cards.append(f"<article class='goal-card'><div class='goal-card-top'><span class='goal-icon' aria-hidden='true'>◎</span><span class='goal-card-label'>OBJETIVO</span></div><strong>{escape(goal['description'])}</strong><span>Meta: ${amount:,.2f} · {months} meses</span><b>${monthly:,.2f} / mes</b></article>")
         element('goal-list').innerHTML = ''.join(cards)
         if not self.goals:
             element('goals-summary').textContent = 'Sin objetivos registrados. Agrega tu primera meta.'
@@ -336,6 +336,7 @@ class Application:
         payload = {'description':description,'target_amount':element('goal-amount').value,'duration_months':int(element('goal-months').value),'dashboard_id':did or None}
         await self.planning.request('financial_goals', did, 'POST', payload)
         element('goal-form').reset()
+        element('goal-editor').open = False
         await self.load()
         notice('Objetivo agregado.')
 
