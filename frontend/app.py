@@ -47,6 +47,31 @@ class DashboardRepository:
         headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + str(sessionStorage.getItem('claro_token')), 'Content-Type': 'application/json'}
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function, 'POST', headers, body)
 
+BUDGET_GROUPS = (
+    ('Necesidades', Decimal('0.50'), ('alimentacion','medicinas','medicina','salud','hogar','transporte','servicios basicos','necesidades')),
+    ('Ahorro', Decimal('0.10'), ('ahorro',)),
+    ('Donaciones', Decimal('0.10'), ('donacion','donaciones')),
+    ('Diversión', Decimal('0.10'), ('diversion','entretenimiento','ocio')),
+    ('Educación', Decimal('0.10'), ('educacion',)),
+    ('Inversión', Decimal('0.10'), ('inversion','inversiones')),
+)
+
+def normalize_category(value):
+    import unicodedata
+    return ''.join(c for c in unicodedata.normalize('NFKD', value.strip().casefold()) if not unicodedata.combining(c))
+
+def budget_summary(movements):
+    income = sum((Decimal(str(m['amount'])) for m in movements if m['kind'] == 'ingreso'), Decimal('0'))
+    totals = {name: Decimal('0') for name, _, _ in BUDGET_GROUPS}
+    unclassified = Decimal('0')
+    for movement in movements:
+        if movement['kind'] != 'gasto': continue
+        category = normalize_category(movement['category'])
+        group = next((name for name, _, aliases in BUDGET_GROUPS if category in aliases), None)
+        if group: totals[group] += Decimal(str(movement['amount']))
+        else: unclassified += Decimal(str(movement['amount']))
+    return income, totals, unclassified
+
 class Application:
     def __init__(self, config):
         http = HttpClient()
@@ -146,6 +171,7 @@ class Application:
         income = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='ingreso'), Decimal('0'))
         expenses = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='gasto'), Decimal('0'))
         for name, value in [('balance', income-expenses),('income', income),('expenses', expenses)]: element(name).textContent=f'${value:,.2f}'
+        self.render_budget(selected)
         shown = [m for m in selected if kind=='todos' or m['kind']==kind]
         rows=[]
         entry = self.apply_dashboard_role()
@@ -155,6 +181,20 @@ class Application:
             actions = f"<button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button>" if can_edit else ""
             rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(m['category'])}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
+    def render_budget(self, movements):
+        income, totals, unclassified = budget_summary(movements)
+        cards = []
+        for name, fraction, _ in BUDGET_GROUPS:
+            limit = income * fraction
+            used = totals[name]
+            remaining = limit - used
+            progress = min(float(used / limit * 100), 100) if limit > 0 else (100 if used > 0 else 0)
+            status = 'over' if remaining < 0 else ''
+            cards.append(f"<article class='budget-card {status}'><div class='budget-head'><strong>{escape(name)}</strong><span>{int(fraction * 100)} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Presupuesto del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div></article>")
+        element('budget-cards').innerHTML = ''.join(cards)
+        show('budget-unclassified', unclassified > 0)
+        element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
+
     async def save(self, event):
         description, category = element('description').value.strip(), element('category').value.strip()
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
@@ -175,6 +215,13 @@ class Application:
             await self.repo.request('/'+str(mid),'DELETE'); await self.load(); notice('Movimiento eliminado.')
         elif action=='edit':
             self.edit_id=mid
+            category = item['category']
+            select = element('category')
+            if not any(str(option.value) == category for option in select.options):
+                option = document.createElement('option')
+                option.value = category
+                option.textContent = category + ' (categoría anterior)'
+                select.appendChild(option)
             for field,key in [('kind','kind'),('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]: element(field).value=str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
 
