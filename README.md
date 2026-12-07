@@ -1,4 +1,4 @@
-# Claro · Gestor de ingresos y gastos
+# Goal · Gestor de ingresos y gastos
 
 Aplicación de finanzas personales en español y USD. Permite crear una cuenta, registrar, editar y eliminar ingresos y gastos, filtrar por mes y tipo, y consultar los totales del período.
 
