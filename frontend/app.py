@@ -209,6 +209,14 @@ class Application:
     async def load_members(self):
         did = element('dashboard').value
         entry = next((d for d in self.dashboard_list if d['id'] == did), None)
+        element('space-summary-name').textContent = entry['name'] if entry else 'Personal'
+        element('space-summary-email').textContent = ''
+        if entry:
+            summary = await self.dashboards.rpc('get_dashboard_summary', {'did': did})
+            if element('dashboard').value != did: return
+            if summary:
+                info = summary[0]
+                element('space-summary-email').textContent = (info.get('email') or '') + (' …' if info['member_count'] > 1 else '')
         element('member-list').innerHTML = ''
         show('members-area', bool(entry and entry['role'] == 'owner'))
         if not entry or entry['role'] != 'owner': return
