@@ -24,7 +24,7 @@ class HttpClient:
         text = await response.string()
         data = json.loads(text) if text else None
         if not response.ok:
-            message = data.get('msg', data.get('error_description', data.get('detail', 'No se pudo completar la operación.'))) if isinstance(data, dict) else 'No se pudo completar la operación.'
+            message = data.get('msg', data.get('error_description', data.get('message', data.get('detail', 'No se pudo completar la operación.')))) if isinstance(data, dict) else 'No se pudo completar la operación.'
             raise ValueError(str(message))
         return data
 
@@ -36,15 +36,24 @@ class AuthService:
 
 class MovementRepository:
     def __init__(self, http, config): self.http, self.config = http, config
-    async def request(self, path='', method='GET', body=None):
+    async def request(self, path='', method='GET', body=None, dashboard_id=None):
         token = sessionStorage.getItem('claro_token')
-        return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path, method, {'Authorization': 'Bearer ' + str(token), 'Content-Type':'application/json'}, body)
+        suffix = ('?dashboard_id=' + dashboard_id) if dashboard_id else ''
+        return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix, method, {'Authorization': 'Bearer ' + str(token), 'Content-Type':'application/json'}, body)
+
+class DashboardRepository:
+    def __init__(self, http, config): self.http, self.config = http, config
+    async def rpc(self, function, body):
+        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + str(sessionStorage.getItem('claro_token')), 'Content-Type': 'application/json'}
+        return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function, 'POST', headers, body)
 
 class Application:
     def __init__(self, config):
         http = HttpClient()
         self.auth = AuthService(http, config)
         self.repo = MovementRepository(http, config)
+        self.dashboards = DashboardRepository(http, config)
+        self.dashboard_list = []
         self.movements = []
         self.edit_id = None
         self.proxies = []
@@ -59,11 +68,12 @@ class Application:
         try: await callback(event)
         except Exception as exc: notice(str(exc), True)
     async def start(self):
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('add-member','click',self.add_member)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
         if sessionStorage.getItem('claro_token'):
             try:
+                await self.load_dashboards()
                 await self.load()
                 self.authenticated(True)
             except Exception:
@@ -84,7 +94,9 @@ class Application:
             notice('Revisa tu correo y confirma tu cuenta antes de iniciar sesión.')
             return
         sessionStorage.setItem('claro_token', token)
-        try: await self.load()
+        try:
+            await self.load_dashboards()
+            await self.load()
         except Exception:
             sessionStorage.removeItem('claro_token')
             raise
@@ -93,8 +105,40 @@ class Application:
     async def signup(self, event): await self.do_auth(True)
     async def logout(self, event):
         sessionStorage.removeItem('claro_token'); self.movements=[]; self.authenticated(False); notice('Sesión cerrada.')
+    async def load_dashboards(self, selected=''):
+        self.dashboard_list = await self.dashboards.rpc('list_my_dashboards', {})
+        options = ["<option value=''>Personal</option>"]
+        for dashboard in self.dashboard_list:
+            options.append(f"<option value='{escape(dashboard['id'], quote=True)}'>{escape(dashboard['name'])}</option>")
+        element('dashboard').innerHTML = ''.join(options)
+        element('dashboard').value = selected
+        self.apply_dashboard_role()
+    def apply_dashboard_role(self):
+        did = element('dashboard').value
+        entry = next((d for d in self.dashboard_list if d['id'] == did), None)
+        show('share-area', bool(entry and entry['role'] == 'owner'))
+        show('movement-form', not entry or entry['role'] != 'viewer')
+        return entry
+    async def change_dashboard(self, event):
+        await self.cancel(None)
+        self.apply_dashboard_role()
+        await self.load()
+    async def create_dashboard(self, event):
+        name = element('dashboard-name').value.strip()
+        if not name: raise ValueError('Escribe un nombre para el espacio.')
+        did = await self.dashboards.rpc('create_dashboard', {'dashboard_name':name})
+        element('dashboard-name').value = ''
+        await self.load_dashboards(did)
+        await self.load()
+        notice('Espacio compartido creado. Agrega a otra persona con su correo.')
+    async def add_member(self, event):
+        email = element('member-email').value.strip()
+        if not email or '@' not in email: raise ValueError('Introduce un correo válido.')
+        await self.dashboards.rpc('add_dashboard_member', {'did': element('dashboard').value, 'member_email':email, 'member_role':element('member-role').value})
+        element('member-email').value = ''
+        notice('Persona agregada al espacio. Aparecerá al iniciar sesión o recargar la página.')
     async def load(self):
-        self.movements = await self.repo.request()
+        self.movements = await self.repo.request(dashboard_id=element('dashboard').value)
         await self.render(None)
     async def render(self, event):
         month, kind = element('month').value, element('filter').value
@@ -104,14 +148,17 @@ class Application:
         for name, value in [('balance', income-expenses),('income', income),('expenses', expenses)]: element(name).textContent=f'${value:,.2f}'
         shown = [m for m in selected if kind=='todos' or m['kind']==kind]
         rows=[]
+        entry = self.apply_dashboard_role()
+        can_edit = not entry or entry['role'] != 'viewer'
         for m in shown:
             positive = m['kind']=='ingreso'
-            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(m['category'])}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td><button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button></td></tr>")
+            actions = f"<button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button>" if can_edit else ""
+            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(m['category'])}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
     async def save(self, event):
         description, category = element('description').value.strip(), element('category').value.strip()
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
-        payload={'kind':element('kind').value,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value}
+        payload={'kind':element('kind').value,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
         await self.repo.request('/'+str(self.edit_id) if self.edit_id else '', 'PATCH' if self.edit_id else 'POST', payload)
         await self.cancel(None); await self.load(); notice('Movimiento guardado correctamente.')
     async def cancel(self,event):
