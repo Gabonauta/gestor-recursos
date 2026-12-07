@@ -46,3 +46,5 @@ Sube el proyecto a la rama `main` de un repositorio. En **Settings → Pages →
 ## Estructura
 
 `frontend/app.py`: interfaz y cliente; `backend/main.py`: API y repositorio; `supabase/schema.sql`: tabla y políticas; `.github/workflows/pages.yml`: publicación.
+
+API desplegada en Render: https://gestor-recursos.onrender.com/health
