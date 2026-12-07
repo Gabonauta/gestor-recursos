@@ -184,14 +184,34 @@ class Application:
     def render_budget(self, movements):
         income, totals, unclassified = budget_summary(movements)
         cards = []
-        for name, fraction, _ in BUDGET_GROUPS:
+        over_names = []
+        near_names = []
+        for index, (name, fraction, _) in enumerate(BUDGET_GROUPS, 1):
             limit = income * fraction
             used = totals[name]
             remaining = limit - used
-            progress = min(float(used / limit * 100), 100) if limit > 0 else (100 if used > 0 else 0)
-            status = 'over' if remaining < 0 else ''
-            cards.append(f"<article class='budget-card {status}'><div class='budget-head'><strong>{escape(name)}</strong><span>{int(fraction * 100)} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Presupuesto del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div></article>")
+            ratio = used / limit if limit > 0 else (Decimal('2') if used > 0 else Decimal('0'))
+            progress = min(float(ratio * 100), 100)
+            if used > limit:
+                level, label = 'over', 'Límite superado'
+                over_names.append(name)
+            elif limit > 0 and ratio >= Decimal('0.8'):
+                level, label = 'near', 'Cerca del límite'
+                near_names.append(name)
+            elif limit <= 0:
+                level, label = 'empty', 'Registra ingresos'
+            else:
+                level, label = 'good', 'Con margen'
+            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(name)}</strong><span>{int(fraction * 100)} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div></article>")
         element('budget-cards').innerHTML = ''.join(cards)
+        alert = element('budget-alert')
+        show('budget-alert', bool(over_names or near_names))
+        alert.classList.toggle('is-over', bool(over_names))
+        alert.classList.toggle('is-near', not over_names and bool(near_names))
+        parts = []
+        if over_names: parts.append('Estás gastando por encima del límite en: ' + ', '.join(over_names) + '.')
+        if near_names: parts.append('Te acercas al límite en: ' + ', '.join(near_names) + '.')
+        alert.textContent = ' '.join(parts)
         show('budget-unclassified', unclassified > 0)
         element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
 
