@@ -61,7 +61,11 @@ def normalize_category(value):
     return ''.join(c for c in unicodedata.normalize('NFKD', value.strip().casefold()) if not unicodedata.combining(c))
 
 def budget_summary(movements):
-    income = sum((Decimal(str(m['amount'])) for m in movements if m['kind'] == 'ingreso'), Decimal('0'))
+    income = sum((Decimal(str(m['amount'])) for m in movements if m['kind'] == 'ingreso' and not m.get('budget_bucket')), Decimal('0'))
+    directed = {name: Decimal('0') for name, _, _ in BUDGET_GROUPS}
+    for m in movements:
+        if m['kind'] == 'ingreso' and m.get('budget_bucket') in directed:
+            directed[m['budget_bucket']] += Decimal(str(m['amount']))
     totals = {name: Decimal('0') for name, _, _ in BUDGET_GROUPS}
     unclassified = Decimal('0')
     for movement in movements:
@@ -70,7 +74,18 @@ def budget_summary(movements):
         group = next((name for name, _, aliases in BUDGET_GROUPS if category in aliases), None)
         if group: totals[group] += Decimal(str(movement['amount']))
         else: unclassified += Decimal(str(movement['amount']))
-    return income, totals, unclassified
+    return income, totals, unclassified, directed
+
+DEFAULT_PERCENTS = {'needs': Decimal('50'), 'savings': Decimal('10'), 'donations': Decimal('10'), 'fun': Decimal('10'), 'education': Decimal('10'), 'investment': Decimal('10')}
+PERCENT_KEYS = ('needs','savings','donations','fun','education','investment')
+
+class PlanningRepository:
+    def __init__(self, http, config): self.http, self.config = http, config
+    async def request(self, table, dashboard_id, method='GET', body=None, row_id=None):
+        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + str(sessionStorage.getItem('claro_token')), 'Content-Type': 'application/json', 'Prefer': 'return=representation'}
+        scope = 'eq.' + dashboard_id if dashboard_id else 'is.null'
+        path = table if method == 'POST' else table + ('?id=eq.' + row_id if row_id else '?dashboard_id=' + scope)
+        return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/' + path, method, headers, body)
 
 class Application:
     def __init__(self, config):
@@ -78,6 +93,9 @@ class Application:
         self.auth = AuthService(http, config)
         self.repo = MovementRepository(http, config)
         self.dashboards = DashboardRepository(http, config)
+        self.planning = PlanningRepository(http, config)
+        self.goals = []
+        self.settings = None
         self.dashboard_list = []
         self.movements = []
         self.edit_id = None
@@ -93,8 +111,9 @@ class Application:
         try: await callback(event)
         except Exception as exc: notice(str(exc), True)
     async def start(self):
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('add-member','click',self.add_member)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
+        element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
         if sessionStorage.getItem('claro_token'):
             try:
@@ -142,7 +161,9 @@ class Application:
         did = element('dashboard').value
         entry = next((d for d in self.dashboard_list if d['id'] == did), None)
         show('share-area', bool(entry and entry['role'] == 'owner'))
-        show('movement-form', not entry or entry['role'] != 'viewer')
+        editable = not entry or entry['role'] != 'viewer'
+        for target in ('movement-form','goal-form','percent-form','direct-income-form'):
+            show(target, editable)
         return entry
     async def change_dashboard(self, event):
         await self.cancel(None)
@@ -163,7 +184,13 @@ class Application:
         element('member-email').value = ''
         notice('Persona agregada al espacio. Aparecerá al iniciar sesión o recargar la página.')
     async def load(self):
-        self.movements = await self.repo.request(dashboard_id=element('dashboard').value)
+        did = element('dashboard').value
+        self.movements = await self.repo.request(dashboard_id=did)
+        self.goals = await self.planning.request('financial_goals', did)
+        settings = await self.planning.request('budget_settings', did)
+        self.settings = settings[0] if settings else None
+        values = self.settings or DEFAULT_PERCENTS
+        for key in PERCENT_KEYS: element('pct-' + key).value = str(values[key])
         await self.render(None)
     async def render(self, event):
         month, kind = element('month').value, element('filter').value
@@ -172,6 +199,7 @@ class Application:
         expenses = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='gasto'), Decimal('0'))
         for name, value in [('balance', income-expenses),('income', income),('expenses', expenses)]: element(name).textContent=f'${value:,.2f}'
         self.render_budget(selected)
+        self.render_goals(selected)
         shown = [m for m in selected if kind=='todos' or m['kind']==kind]
         rows=[]
         entry = self.apply_dashboard_role()
@@ -179,15 +207,20 @@ class Application:
         for m in shown:
             positive = m['kind']=='ingreso'
             actions = f"<button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button>" if can_edit else ""
-            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(m['category'])}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
+            category_label = ('Ingreso directo: ' + m['budget_bucket']) if m.get('budget_bucket') else m['category']
+            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
     def render_budget(self, movements):
-        income, totals, unclassified = budget_summary(movements)
+        income, totals, unclassified, directed = budget_summary(movements)
         cards = []
+        entry = self.apply_dashboard_role()
+        can_edit = not entry or entry['role'] != 'viewer'
         over_names = []
         near_names = []
         for index, (name, fraction, _) in enumerate(BUDGET_GROUPS, 1):
-            limit = income * fraction
+            key = PERCENT_KEYS[index - 1]
+            fraction = Decimal(str((self.settings or DEFAULT_PERCENTS)[key])) / Decimal('100')
+            limit = income * fraction + directed[name]
             used = totals[name]
             remaining = limit - used
             ratio = used / limit if limit > 0 else (Decimal('2') if used > 0 else Decimal('0'))
@@ -202,7 +235,8 @@ class Application:
                 level, label = 'empty', 'Registra ingresos'
             else:
                 level, label = 'good', 'Con margen'
-            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(name)}</strong><span>{int(fraction * 100)} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div></article>")
+            direct_button = f"<button type='button' class='direct-add' data-bucket='{escape(name, quote=True)}'>+ Agregar ingreso</button>" if can_edit else ''
+            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(name)}</strong><span>{fraction * 100:g} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
         element('budget-cards').innerHTML = ''.join(cards)
         alert = element('budget-alert')
         show('budget-alert', bool(over_names or near_names))
@@ -215,10 +249,78 @@ class Application:
         show('budget-unclassified', unclassified > 0)
         element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
 
+    def render_goals(self, movements):
+        from decimal import ROUND_UP
+        _, totals, _, _ = budget_summary(movements)
+        cards = []
+        required = Decimal('0')
+        for goal in self.goals:
+            amount = Decimal(str(goal['target_amount']))
+            months = int(goal['duration_months'])
+            monthly = (amount / months).quantize(Decimal('0.01'), rounding=ROUND_UP)
+            required += monthly
+            cards.append(f"<article class='goal-card'><strong>{escape(goal['description'])}</strong><span>Meta: ${amount:,.2f} · {months} meses</span><b>${monthly:,.2f} / mes</b></article>")
+        element('goal-list').innerHTML = ''.join(cards)
+        if not self.goals:
+            element('goals-summary').textContent = 'Sin objetivos registrados. Agrega tu primera meta.'
+            return
+        ordinary, _, _, directed = budget_summary(movements)
+        percentage = Decimal(str((self.settings or DEFAULT_PERCENTS)['savings'])) / Decimal('100')
+        available = ordinary * percentage + directed['Ahorro']
+        saved = totals['Ahorro']
+        difference = available - required
+        comparison = f'Faltan ${abs(difference):,.2f} en el presupuesto de ahorro mensual.' if difference < 0 else f'El presupuesto de ahorro cubre las metas; sobran ${difference:,.2f}.'
+        element('goals-summary').textContent = f'Ahorro requerido: ${required:,.2f} / mes · Presupuesto de ahorro del período: ${available:,.2f} · Ahorro registrado: ${saved:,.2f}. {comparison}'
+
+    async def add_goal(self, event):
+        description = element('goal-description').value.strip()
+        if not description: raise ValueError('Escribe la descripción del objetivo.')
+        did = element('dashboard').value
+        payload = {'description':description,'target_amount':element('goal-amount').value,'duration_months':int(element('goal-months').value),'dashboard_id':did or None}
+        await self.planning.request('financial_goals', did, 'POST', payload)
+        element('goal-form').reset()
+        await self.load()
+        notice('Objetivo agregado.')
+
+    async def save_percents(self, event):
+        try: values = {key: Decimal(element('pct-' + key).value) for key in PERCENT_KEYS}
+        except Exception: raise ValueError('Introduce porcentajes válidos.')
+        if any(not value.is_finite() or value < 0 or value > 100 or value.as_tuple().exponent < -2 for value in values.values()): raise ValueError('Cada porcentaje debe estar entre 0 y 100 y tener máximo dos decimales.')
+        if sum(values.values()) != Decimal('100'): raise ValueError('Los porcentajes deben sumar exactamente 100 %.')
+        did = element('dashboard').value
+        payload = {key:str(value) for key,value in values.items()}
+        if self.settings:
+            await self.planning.request('budget_settings', did, 'PATCH', payload, self.settings['id'])
+        else:
+            payload['dashboard_id'] = did or None
+            await self.planning.request('budget_settings', did, 'POST', payload)
+        await self.load()
+        notice('Porcentajes guardados para este espacio.')
+
+    async def select_direct_bucket(self, event):
+        bucket = event.target.getAttribute('data-bucket')
+        if bucket:
+            element('direct-bucket').value = bucket
+            element('direct-income-form').scrollIntoView()
+            element('direct-amount').focus()
+
+    async def add_direct_income(self, event):
+        description = element('direct-description').value.strip()
+        if not description: raise ValueError('Escribe una descripción para el ingreso.')
+        payload={'kind':'ingreso','category':'Otros ingresos','description':description,'amount':element('direct-amount').value,'occurred_on':element('direct-date').value,'dashboard_id':element('dashboard').value or None,'budget_bucket':element('direct-bucket').value}
+        await self.repo.request('', 'POST', payload)
+        element('direct-income-form').reset()
+        element('direct-date').value = date.today().isoformat()
+        await self.load()
+        notice('Ingreso directo agregado a la categoría seleccionada.')
+
     async def save(self, event):
         description, category = element('description').value.strip(), element('category').value.strip()
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
         payload={'kind':element('kind').value,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
+        if self.edit_id:
+            original = next((m for m in self.movements if int(m['id']) == self.edit_id), None)
+            if original and original.get('budget_bucket') and payload['kind'] == 'ingreso': payload['budget_bucket'] = original['budget_bucket']
         await self.repo.request('/'+str(self.edit_id) if self.edit_id else '', 'PATCH' if self.edit_id else 'POST', payload)
         await self.cancel(None); await self.load(); notice('Movimiento guardado correctamente.')
     async def cancel(self,event):
