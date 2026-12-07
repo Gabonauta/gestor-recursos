@@ -3,6 +3,7 @@ import os
 from datetime import date
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
@@ -21,6 +22,7 @@ class Movement(BaseModel):
     category: str = Field(min_length=1, max_length=60)
     amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     occurred_on: date
+    dashboard_id: UUID | None = None
 
 class SupabaseRepository:
     """Forward user's JWT; never use a privileged server key."""
@@ -49,8 +51,9 @@ def health():
     return {'status': 'ok'}
 
 @app.get('/movements')
-async def list_movements(repo: SupabaseRepository = Depends(repository)):
-    return await repo.request('GET', 'movements', params={'select': '*', 'order': 'occurred_on.desc,created_at.desc'})
+async def list_movements(dashboard_id: UUID | None = None, repo: SupabaseRepository = Depends(repository)):
+    scope = f'eq.{dashboard_id}' if dashboard_id else 'is.null'
+    return await repo.request('GET', 'movements', params={'select': '*', 'dashboard_id': scope, 'order': 'occurred_on.desc,created_at.desc'})
 
 @app.post('/movements', status_code=201)
 async def create_movement(movement: Movement, repo: SupabaseRepository = Depends(repository)):
