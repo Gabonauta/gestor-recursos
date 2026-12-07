@@ -111,7 +111,7 @@ class Application:
         try: await callback(event)
         except Exception as exc: notice(str(exc), True)
     async def start(self):
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -149,18 +149,22 @@ class Application:
     async def signup(self, event): await self.do_auth(True)
     async def logout(self, event):
         sessionStorage.removeItem('claro_token'); self.movements=[]; self.authenticated(False); notice('Sesión cerrada.')
-    async def load_dashboards(self, selected=''):
+    async def load_dashboards(self, selected=None):
         self.dashboard_list = await self.dashboards.rpc('list_my_dashboards', {})
         options = ["<option value=''>Personal</option>"]
         for dashboard in self.dashboard_list:
             options.append(f"<option value='{escape(dashboard['id'], quote=True)}'>{escape(dashboard['name'])}</option>")
         element('dashboard').innerHTML = ''.join(options)
+        if selected is None:
+            selected = await self.dashboards.rpc('get_default_dashboard', {}) or ''
+        if selected and not any(d['id'] == selected for d in self.dashboard_list): selected = ''
         element('dashboard').value = selected
         self.apply_dashboard_role()
     def apply_dashboard_role(self):
         did = element('dashboard').value
         entry = next((d for d in self.dashboard_list if d['id'] == did), None)
         show('share-area', bool(entry and entry['role'] == 'owner'))
+        show('delete-dashboard', bool(entry and entry['role'] == 'owner'))
         editable = not entry or entry['role'] != 'viewer'
         for target in ('movement-form','goal-form','percent-form','direct-income-form'):
             show(target, editable)
@@ -169,6 +173,24 @@ class Application:
         await self.cancel(None)
         self.apply_dashboard_role()
         await self.load()
+    async def set_default_dashboard(self, event):
+        did = element('dashboard').value or None
+        await self.dashboards.rpc('set_default_dashboard', {'did': did})
+        notice('Espacio predeterminado actualizado.')
+
+    async def delete_dashboard(self, event):
+        did = element('dashboard').value
+        entry = next ( (d for d in self.dashboard_list if d['id'] == did), None)
+        if not entry or entry['role'] != 'owner':
+            raise ValueError('Solo el propietario puede eliminar un espacio compartido.')
+        message = f"¿Eliminar el espacio «{entry['name']}»? Se borrarán permanentemente sus movimientos, objetivos, porcentajes y acceso de todos sus miembros. Esta acción no se puede deshacer."
+        if not window.confirm(message): return
+        await self.dashboards.rpc('delete_dashboard', {'did': did})
+        await self.cancel(None)
+        await self.load_dashboards('')
+        await self.load()
+        notice('Espacio compartido eliminado.')
+
     async def create_dashboard(self, event):
         name = element('dashboard-name').value.strip()
         if not name: raise ValueError('Escribe un nombre para el espacio.')
