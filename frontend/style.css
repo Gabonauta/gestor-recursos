@@ -38,3 +38,13 @@
 .comparison-bar{height:100%;width:0;border-radius:6px}
 .income-bar{background:#6aa67a}.expense-bar{background:#da9571}
 @media(max-width:600px){header{flex-direction:column;gap:18px}.header-actions{justify-content:flex-start}.header-space-controls{align-items:stretch}.header-space-controls label{width:100%}.header-space-controls select{flex:1}.comparison-row{grid-template-columns:65px 1fr auto;gap:7px}.comparison-row strong{min-width:65px;font-size:11px}}
+
+/* Marca, espacio y sesión comparten la franja superior. */
+header{display:block;margin-bottom:32px}
+.header-top{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.header-top .brand{flex:0 0 auto;white-space:nowrap}
+.header-actions{align-items:center}
+.header-space-controls{align-items:center}
+.hero{margin-top:36px}
+@media(max-width:900px){aside{display:none}main{padding-top:24px}}
+@media(max-width:600px){header{display:block}.header-top{align-items:center;gap:8px;flex-wrap:wrap}.header-actions{align-items:center;flex:1;justify-content:flex-end;gap:6px}.header-space-controls{align-items:center;gap:6px}.header-space-controls label{display:none}.header-space-controls select{min-width:90px;max-width:140px}.header-actions button{padding:10px;font-size:11px}.header-top .brand{font-size:24px}.header-top .brandmark{width:30px;height:30px}.hero{margin-top:26px}}

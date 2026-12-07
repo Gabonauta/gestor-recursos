@@ -97,6 +97,7 @@ class Application:
         self.goals = []
         self.settings = None
         self.dashboard_list = []
+        self.default_dashboard = ''
         self.movements = []
         self.edit_id = None
         self.proxies = []
@@ -156,14 +157,17 @@ class Application:
         for dashboard in self.dashboard_list:
             options.append(f"<option value='{escape(dashboard['id'], quote=True)}'>{escape(dashboard['name'])}</option>")
         element('dashboard').innerHTML = ''.join(options)
-        if selected is None:
-            selected = await self.dashboards.rpc('get_default_dashboard', {}) or ''
+        self.default_dashboard = await self.dashboards.rpc('get_default_dashboard', {}) or ''
+        if self.default_dashboard and not any(d['id'] == self.default_dashboard for d in self.dashboard_list):
+            self.default_dashboard = ''
+        if selected is None: selected = self.default_dashboard
         if selected and not any(d['id'] == selected for d in self.dashboard_list): selected = ''
         element('dashboard').value = selected
         self.apply_dashboard_role()
     def apply_dashboard_role(self):
         did = element('dashboard').value
         entry = next((d for d in self.dashboard_list if d['id'] == did), None)
+        show('set-default-dashboard', did != self.default_dashboard)
         show('share-area', bool(entry and entry['role'] == 'owner'))
         show('delete-dashboard', bool(entry and entry['role'] == 'owner'))
         editable = not entry or entry['role'] != 'viewer'
@@ -177,6 +181,8 @@ class Application:
     async def set_default_dashboard(self, event):
         did = element('dashboard').value or None
         await self.dashboards.rpc('set_default_dashboard', {'did': did})
+        self.default_dashboard = did or ''
+        self.apply_dashboard_role()
         notice('Espacio predeterminado actualizado.')
 
     async def delete_dashboard(self, event):
