@@ -204,8 +204,22 @@ class Application:
         if not email or '@' not in email: raise ValueError('Introduce un correo válido.')
         await self.dashboards.rpc('add_dashboard_member', {'did': element('dashboard').value, 'member_email':email, 'member_role':element('member-role').value})
         element('member-email').value = ''
+        await self.load_members()
         notice('Persona agregada al espacio. Aparecerá al iniciar sesión o recargar la página.')
+    async def load_members(self):
+        did = element('dashboard').value
+        entry = next((d for d in self.dashboard_list if d['id'] == did), None)
+        element('member-list').innerHTML = ''
+        show('members-area', bool(entry and entry['role'] == 'owner'))
+        if not entry or entry['role'] != 'owner': return
+        members = await self.dashboards.rpc('list_dashboard_members', {'did': did})
+        if element('dashboard').value != did: return
+        labels = {'owner': 'Propietario', 'editor': 'Puede gestionar movimientos', 'viewer': 'Solo puede consultar'}
+        items = [f"<li><span>{escape(str(member.get('email') or 'Sin correo'))}</span> <strong>{escape(labels.get(member['role'], member['role']))}</strong></li>" for member in members]
+        element('member-list').innerHTML = ''.join(items) if items else '<li>No hay personas registradas.</li>'
+
     async def load(self):
+        await self.load_members()
         did = element('dashboard').value
         self.movements = await self.repo.request(dashboard_id=did)
         self.goals = await self.planning.request('financial_goals', did)
