@@ -64,3 +64,10 @@ header{display:block;margin-bottom:32px}
 .goal-editor .goal-form{margin-top:18px}
 @media(max-width:900px){.goal-list{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:600px){.goal-list{grid-template-columns:1fr}}
+
+.progress { display: flex; align-items: center; gap: 10px; }
+.progress-spinner { width: 1.1em; height: 1.1em; flex: 0 0 auto; border: 2px solid #a4bca7; border-top-color: #315a46; border-radius: 50%; animation: goal-spin .8s linear infinite; }
+.recovery { margin: 0 0 16px; }
+.auth .recovery { margin: 14px 0 0; }
+@keyframes goal-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .progress-spinner { animation: none; } }

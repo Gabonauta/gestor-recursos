@@ -4,7 +4,7 @@ import json
 from datetime import date
 from decimal import Decimal
 from html import escape
-from js import document, sessionStorage, window
+from js import AbortController, document, sessionStorage, window
 from pyodide.ffi import create_proxy
 from pyodide.http import pyfetch
 
@@ -16,23 +16,74 @@ def notice(message='', error=False):
     element('notice').classList.toggle('error', error)
     show('notice', bool(message))
 
+def progress(message=''):
+    element('progress-text').textContent = message
+    show('app-progress', bool(message))
+
+
+class RequestError(ValueError):
+    def __init__(self, message, *, status=None, code=None):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+def connection_error():
+    if not window.navigator.onLine:
+        return RequestError('No tienes conexión a internet. Conéctate y vuelve a intentar.')
+    return RequestError('No pudimos conectar con el servicio. Revisa tu conexión y vuelve a intentar.')
+
+
 class HttpClient:
     async def request(self, url, method='GET', headers=None, body=None):
-        args = {'method': method, 'headers': headers or {}}
+        if not window.navigator.onLine:
+            raise connection_error()
+        controller = AbortController.new()
+        args = {'method': method, 'headers': headers or {}, 'signal': controller.signal}
         if body is not None: args['body'] = json.dumps(body)
-        response = await pyfetch(url, **args)
-        text = await response.string()
-        data = json.loads(text) if text else None
+
+        async def read():
+            response = await pyfetch(url, **args)
+            return response, await response.string()
+
+        try:
+            response, text = await asyncio.wait_for(read(), timeout=25)
+        except TimeoutError:
+            raise RequestError('El servicio tardó demasiado en responder. Vuelve a intentar.') from None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise connection_error() from None
+        finally:
+            controller.abort()
+
+        status = response.status
+        if status == 429:
+            raise RequestError('Demasiados intentos. Espera un momento antes de volver a intentar.', status=status)
+        if status >= 500:
+            raise RequestError('El servicio no está disponible en este momento. Vuelve a intentar en unos minutos.', status=status)
+
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            raise RequestError('El servicio devolvió una respuesta inesperada. Vuelve a intentar.', status=status) from None
         if not response.ok:
-            message = data.get('msg', data.get('error_description', data.get('message', data.get('detail', 'No se pudo completar la operación.')))) if isinstance(data, dict) else 'No se pudo completar la operación.'
-            raise ValueError(str(message))
+            details = data if isinstance(data, dict) else {}
+            message = next((details[key] for key in ('msg', 'error_description', 'message', 'detail') if details.get(key)), 'No se pudo completar la operación.')
+            raise RequestError(str(message), status=status, code=details.get('error_code') or details.get('code'))
         return data
 
 class AuthService:
     def __init__(self, http, config): self.http, self.config = http, config
     async def login(self, email, password, signup=False):
         path = '/auth/v1/signup' if signup else '/auth/v1/token?grant_type=password'
-        return await self.http.request(self.config['supabase_url'].rstrip('/') + path, 'POST', {'apikey': self.config['supabase_publishable_key'], 'Content-Type':'application/json'}, {'email':email,'password':password})
+        try:
+            return await self.http.request(self.config['supabase_url'].rstrip('/') + path, 'POST', {'apikey': self.config['supabase_publishable_key'], 'Content-Type':'application/json'}, {'email':email,'password':password})
+        except RequestError as exc:
+            if not signup and exc.code == 'invalid_credentials':
+                raise ValueError('El correo o la contraseña no son correctos.') from None
+            if not signup and exc.code == 'email_not_confirmed':
+                raise ValueError('Confirma tu correo antes de iniciar sesión.') from None
+            raise
 
 class MovementRepository:
     def __init__(self, http, config): self.http, self.config = http, config
@@ -101,6 +152,7 @@ class Application:
         self.movements = []
         self.edit_id = None
         self.proxies = []
+        self.auth_busy = False
     def bind(self, name, event, callback):
         def invoke(e):
             e.preventDefault()
@@ -112,41 +164,84 @@ class Application:
         try: await callback(event)
         except Exception as exc: notice(str(exc), True)
     async def start(self):
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
+        window.goalBoot.finish()
+        self.authenticated(False)
         if sessionStorage.getItem('claro_token'):
-            try:
-                await self.load_dashboards()
-                await self.load()
-                self.authenticated(True)
-                notice('')
-            except Exception:
-                sessionStorage.removeItem('claro_token')
-                self.authenticated(False)
-                notice('La sesión expiró o la API no está disponible. Vuelve a iniciar sesión.', True)
+            await self.restore_session()
         else:
-            self.authenticated(False)
             notice('')
     def authenticated(self, value):
         show('auth', not value); show('app', value); show('logout', value); show('header-space-controls', value)
-    async def do_auth(self, signup=False):
-        email, password = element('email').value.strip(), element('password').value
-        if not email or len(password) < 6: raise ValueError('Introduce tu correo y una contraseña de al menos 6 caracteres.')
-        data = await self.auth.login(email,password,signup)
-        token = data.get('access_token')
-        if not token:
-            notice('Revisa tu correo y confirma tu cuenta antes de iniciar sesión.')
-            return
-        sessionStorage.setItem('claro_token', token)
+    def set_auth_busy(self, busy):
+        self.auth_busy = busy
+        element('auth-form').setAttribute('aria-busy', 'true' if busy else 'false')
+        for name in ('email', 'password', 'signin', 'signup', 'retry-session'):
+            element(name).disabled = busy
+    async def open_session(self):
+        progress('Cargando tu espacio…')
         try:
             await self.load_dashboards()
             await self.load()
-        except Exception:
-            sessionStorage.removeItem('claro_token')
+        except RequestError as exc:
+            if exc.status == 401:
+                sessionStorage.removeItem('claro_token')
+                raise ValueError('Tu sesión expiró. Vuelve a iniciar sesión.') from None
             raise
-        self.authenticated(True); element('password').value=''; notice('')
+        self.authenticated(True)
+        element('password').value = ''
+        notice('')
+    async def run_auth(self, credentials=None, signup=False):
+        if self.auth_busy: return
+        self.set_auth_busy(True)
+        show('retry-session', False)
+        notice('')
+        progress('Creando cuenta…' if signup else 'Iniciando sesión…' if credentials else 'Restaurando tu sesión…')
+
+        async def mark_slow():
+            await asyncio.sleep(5)
+            progress('Goal está tardando más de lo habitual. Seguimos esperando…')
+
+        async def attempt():
+            if credentials:
+                sessionStorage.removeItem('claro_token')
+                data = await self.auth.login(*credentials, signup=signup)
+                if not isinstance(data, dict):
+                    raise ValueError('No pudimos verificar la respuesta de inicio de sesión. Vuelve a intentar.')
+                token = data.get('access_token')
+                if not token:
+                    if signup:
+                        notice('Revisa tu correo y confirma tu cuenta antes de iniciar sesión.')
+                        return
+                    raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.')
+                sessionStorage.setItem('claro_token', token)
+                element('password').value = ''
+            await self.open_session()
+
+        slow = asyncio.create_task(mark_slow())
+        try:
+            await asyncio.wait_for(attempt(), timeout=35)
+        except TimeoutError:
+            notice('Goal tardó demasiado en responder. Vuelve a intentar.', True)
+            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+        except ValueError as exc:
+            notice(str(exc), True)
+            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+        except Exception:
+            notice('No pudimos abrir Goal. Vuelve a intentar.', True)
+            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+        finally:
+            slow.cancel()
+            progress()
+            self.set_auth_busy(False)
+    async def restore_session(self, event=None): await self.run_auth()
+    async def do_auth(self, signup=False):
+        email, password = element('email').value.strip(), element('password').value
+        if not email or len(password) < 6: raise ValueError('Introduce tu correo y una contraseña de al menos 6 caracteres.')
+        await self.run_auth((email, password), signup)
     async def login(self, event): await self.do_auth()
     async def signup(self, event): await self.do_auth(True)
     async def logout(self, event):
@@ -410,12 +505,13 @@ async def main():
     try:
         config=await HttpClient().request('config.json')
         if not all(config.get(k) for k in ('supabase_url','supabase_publishable_key','api_url')):
-            notice('Configura Supabase y la URL de la API en frontend/config.json para comenzar.',True); return
+            window.goalBoot.fail('No pudimos cargar la configuración de Goal. Vuelve a intentar.'); return
         app=Application(config)
         window.claro_app = 'ready'
         # Preserve Python event handlers for the lifetime of the page.
         globals()['application']=app
         await app.start()
-    except Exception as exc: notice('No se pudo iniciar la aplicación: '+str(exc),True)
+    except RequestError as exc: window.goalBoot.fail(str(exc))
+    except Exception: window.goalBoot.fail('No pudimos iniciar Goal. Vuelve a cargar la página.')
 
 asyncio.ensure_future(main())
