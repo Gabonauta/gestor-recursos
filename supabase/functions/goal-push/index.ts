@@ -37,7 +37,7 @@ async function rpc(name: string, body: Record<string, unknown>) {
   return result.status === 204 ? null : await result.json();
 }
 
-async function dispatch(job: Job, vapid: { subject: string; publicKey: string; privateKey: string }) {
+async function sendPushJob(job: Job, vapid: { subject: string; publicKey: string; privateKey: string }) {
   let outcome = "failed";
   try {
     if (safeEndpoint(job.endpoint) && /^\d{1,19}$/.test(job.notice_id)) {
@@ -75,20 +75,20 @@ async function dispatch(job: Job, vapid: { subject: string; publicKey: string; p
 
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response(null, { status: 405 });
-  const dispatch = req.headers.get("x-goal-dispatch") ?? "";
+  const dispatchToken = req.headers.get("x-goal-dispatch") ?? "";
   const secret = Deno.env.get("GOAL_PUSH_DISPATCH_SECRET") ?? "";
   try {
     let settings: { subject: string; publicKey: string; privateKey: string } | null;
     if (secret) {
-      if (secret.length < 32 || !matchesSecret(secret, dispatch)) return new Response(null, { status: 401 });
+      if (secret.length < 32 || !matchesSecret(secret, dispatchToken)) return new Response(null, { status: 401 });
       settings = {
         subject: Deno.env.get("GOAL_PUSH_VAPID_SUBJECT") ?? "",
         publicKey: Deno.env.get("GOAL_PUSH_VAPID_PUBLIC") ?? "",
         privateKey: Deno.env.get("GOAL_PUSH_VAPID_PRIVATE") ?? "",
       };
     } else {
-      if (!/^[a-f0-9]{64}$/.test(dispatch)) return new Response(null, { status: 401 });
-      settings = await rpc("goal_push_runtime_config", { dispatch });
+      if (!/^[a-f0-9]{64}$/.test(dispatchToken)) return new Response(null, { status: 401 });
+      settings = await rpc("goal_push_runtime_config", { dispatch: dispatchToken });
       if (!settings) return new Response(null, { status: 401 });
     }
     const { subject, publicKey, privateKey } = settings;
@@ -98,7 +98,7 @@ Deno.serve(async (req) => {
     const counts: Record<string, number> = {};
     for (let i = 0; i < jobs.length; i += 10) {
       const batch = await Promise.allSettled(jobs.slice(i, i + 10).map(
-        (job) => dispatch(job, { subject, publicKey, privateKey }),
+        (job) => sendPushJob(job, { subject, publicKey, privateKey }),
       ));
       for (const result of batch) {
         const key = result.status === "fulfilled" ? result.value : "queue_error";
