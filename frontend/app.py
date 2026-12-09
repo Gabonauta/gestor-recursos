@@ -4,8 +4,8 @@ import json
 from datetime import date
 from decimal import Decimal
 from html import escape
-from js import AbortController, document, sessionStorage, window
-from pyodide.ffi import create_proxy
+from js import AbortController, Object, document, sessionStorage, window
+from pyodide.ffi import create_proxy, to_js
 from pyodide.http import pyfetch
 
 
@@ -246,8 +246,21 @@ class MovementNotifications:
         if not button or button.disabled:
             return
         nid = str(button.getAttribute('data-notification-id'))
+        await self.open_id(nid, button)
+
+    async def follow_push(self):
+        url = window.URL.new(window.location.href)
+        nid = str(url.searchParams.get('goal_notice') or '')
+        if not nid.isascii() or not nid.isdigit() or not 1 <= len(nid) <= 19:
+            return
+        if await self.open_id(nid):
+            url.searchParams.delete('goal_notice')
+            window.history.replaceState(None, '', url.href)
+
+    async def open_id(self, nid, button=None):
         version = self.version
-        button.disabled = True
+        if button:
+            button.disabled = True
         async with self.lock:
             try:
                 if version != self.version:
@@ -258,8 +271,9 @@ class MovementNotifications:
                 if not data:
                     self.items.pop(nid, None)
                     self.render()
-                    self.status('Ya no tienes acceso a esta notificación.')
-                    return
+                    result = 'Ya no tienes acceso a esta notificación.'
+                    self.status(result) if button else notice(result, True)
+                    return True
                 if nid in self.items and not self.items[nid]['is_read']:
                     self.items[nid]['is_read'] = True
                     self.unread = max(0, self.unread - 1)
@@ -282,11 +296,15 @@ class MovementNotifications:
                         element('notification-detail-' + key).textContent = value
                 if not dialog.open:
                     dialog.showModal()
+                return True
             except Exception:
                 if version == self.version:
-                    self.status('No pudimos abrir el movimiento. Intenta nuevamente.')
+                    result = 'No pudimos abrir el movimiento. Intenta nuevamente.'
+                    self.status(result) if button else notice(result, True)
+                return False
             finally:
-                button.disabled = False
+                if button:
+                    button.disabled = False
 
     async def close(self, event):
         element('notification-dialog').close()
@@ -298,6 +316,7 @@ class MovementNotifications:
 
 class Application:
     def __init__(self, config):
+        self.config = config
         http = HttpClient()
         self.auth = AuthService(http, config)
         self.repo = MovementRepository(http, config)
@@ -377,6 +396,15 @@ class Application:
         self.authenticated(True)
         element('password').value = ''
         notice('')
+        if getattr(window, 'goalPush', None):
+            settings = {
+                'url': self.config['supabase_url'].rstrip('/'),
+                'apiKey': self.config['supabase_publishable_key'],
+                'vapidKey': self.config.get('web_push_vapid_public_key', ''),
+            }
+            window.goalPush.start(to_js(settings, dict_converter=Object.fromEntries),
+                                  sessionStorage.getItem('claro_token'))
+        asyncio.create_task(self.notifications.follow_push())
     async def run_auth(self, credentials=None, signup=False):
         if self.auth_busy: return
         self.set_auth_busy(True)
@@ -428,6 +456,8 @@ class Application:
     async def login(self, event): await self.do_auth()
     async def signup(self, event): await self.do_auth(True)
     async def logout(self, event):
+        if getattr(window, 'goalPush', None):
+            window.goalPush.stop()
         sessionStorage.removeItem('claro_token'); self.movements=[]; self.authenticated(False); notice('Sesión cerrada.')
     async def load_dashboards(self, selected=None):
         self.dashboard_list = await self.dashboards.rpc('list_my_dashboards', {})

@@ -10,3 +10,34 @@ self.addEventListener('fetch', event => {
   if (event.request.mode !== 'navigate') return;
   event.respondWith(fetch(event.request).catch(() => caches.match(OFFLINE_URL)));
 });
+
+self.addEventListener('push', event => {
+  let id;
+  try { id = event.data?.json()?.id; } catch {}
+  if (typeof id !== 'string' || !/^\d{1,19}$/.test(id)) return;
+  event.waitUntil(self.registration.showNotification('Nuevo movimiento en Goal', {
+    body: 'Abre Goal para ver el detalle.',
+    icon: new URL('icons/icon-192.png', self.registration.scope).href,
+    tag: 'goal-movement-' + id,
+    data: { id },
+  }));
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const id = event.notification.data?.id;
+  if (typeof id !== 'string' || !/^\d{1,19}$/.test(id)) return;
+  const target = new URL(self.registration.scope);
+  target.searchParams.set('goal_notice', id);
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const existing = windows.find(client => client.url.startsWith(self.registration.scope));
+    if (existing) {
+      try {
+        const moved = await existing.navigate(target.href);
+        if (moved) return await moved.focus();
+      } catch {}
+    }
+    return self.clients.openWindow(target.href);
+  })());
+});

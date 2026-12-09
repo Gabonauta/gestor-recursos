@@ -58,3 +58,49 @@ requieren cambios en Render. Solo las inserciones posteriores a la migración
 en espacios compartidos generan avisos. Los miembros actuales (incluidos los
 lectores) tienen acceso al historial de su espacio y cada uno conserva su
 propio estado de lectura. No se crean avisos para movimientos personales.
+
+### Avisos del sistema (Web Push)
+
+El aviso **Activar avisos** solicita permiso únicamente al pulsarlo. Cada
+dispositivo y cuenta activa o desactiva sus avisos desde la campana. Cerrar Goal
+mantiene la suscripción; cerrar sesión intenta retirar la suscripción local y
+del servidor. La campana sigue funcionando sin configurar Web Push.
+
+El aviso del teléfono es genérico (sin espacio, importe, descripción ni
+nombres). Al tocarlo, Goal abre el movimiento después de validar la sesión y
+los permisos del espacio, incluso si tiene que pedir iniciar sesión. Un
+movimiento personal no entra en la cola. Android y los permisos del navegador
+pueden bloquear el aviso.
+
+**Activación en un entorno:**
+
+1. Aplica la migración `20261209173000_goal_web_push.sql` después de la de
+   notificaciones. La migración no activa cron ni envía mensajes por sí sola.
+2. Genera una pareja de claves VAPID con una herramienta de confianza en un
+   entorno privado. Configura como secretos de la Edge Function
+   `GOAL_PUSH_VAPID_PRIVATE`, `GOAL_PUSH_VAPID_PUBLIC`,
+   `GOAL_PUSH_VAPID_SUBJECT` (contacto en formato `mailto:`) y
+   `GOAL_PUSH_DISPATCH_SECRET` (secreto aleatorio de alta entropía). Nunca
+   subas la clave privada ni el secreto de envío al repositorio o al frontend.
+   Despliega `goal-push` con el archivo `supabase/config.toml`: la función
+   verifica su secreto dedicado y sus RPC internos requieren `service_role`.
+3. En Vault, registra `goal_push_url` (la URL HTTPS de esa función) y
+   `goal_push_dispatch_secret` (el mismo secreto de envío). Habilita
+   `pg_cron` y `pg_net` y ejecuta `supabase/deploy/enable_goal_push.sql`.
+   El cron revisa la cola cada minuto y solo llama a la Edge Function si hay
+   trabajo. Cada solicitud procesa hasta 20 destinos; una suscripción fallida
+   tiene hasta 4 intentos y una caducada se desactiva.
+4. Agrega **solo** la clave VAPID pública como `web_push_vapid_public_key`
+   en `frontend/config.json`, publica el frontend y prueba con dos cuentas en
+   un espacio de prueba. Comprueba el caso con Goal cerrada, la pantalla
+   bloqueada, el permiso denegado y que un gasto en un espacio distinto no
+   llegue a la otra cuenta. Confirma también que tocar el aviso inicia sesión
+   si corresponde y abre el movimiento correcto.
+
+Este flujo no requiere contratar un proveedor de notificaciones aparte ni
+cambios en Render. El cron puede producir como máximo 44.640 invocaciones de
+la función en un mes de 31 días (una por minuto con trabajo), además del uso
+habitual de la organización. Revisa los límites de Supabase antes de activar
+el servicio. Para suspender el envío, ejecuta
+`select cron.unschedule('goal-web-push');`; el historial de la campana permanece
+disponible.

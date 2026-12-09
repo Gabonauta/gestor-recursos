@@ -1,0 +1,5 @@
+project_id = "gestor-recursos"
+
+[functions.goal-push]
+# The database cron authenticates to this one function using its dedicated secret.
+verify_jwt = false
