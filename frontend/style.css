@@ -113,3 +113,7 @@ header{display:block;margin-bottom:32px}
 .goals-message.near{color:#744a1a}
 .goals-message.met,.goals-message.over,.saving{color:#315a46}
 .goals-planned{margin-top:6px;font-weight:400}
+
+.budget-examples{font-size:12px;line-height:1.4;color:#597065;margin:6px 0 12px}
+.budget-head strong{min-width:0;overflow-wrap:anywhere}
+.budget-head span{flex-shrink:0}

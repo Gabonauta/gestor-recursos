@@ -226,14 +226,26 @@ class DashboardRepository:
         headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + await self.auth.access_token(), 'Content-Type': 'application/json'}
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function, 'POST', headers, body)
 
-BUDGET_GROUPS = (
-    ('Necesidades', Decimal('0.50'), ('alimentacion','medicinas','medicina','salud','hogar','transporte','servicios basicos','vestimenta','necesidades')),
-    ('Ahorro', Decimal('0.10'), ('ahorro',)),
-    ('Donaciones', Decimal('0.10'), ('donacion','donaciones')),
-    ('Diversión', Decimal('0.10'), ('diversion','entretenimiento','ocio')),
-    ('Educación', Decimal('0.10'), ('educacion',)),
-    ('Inversión', Decimal('0.10'), ('inversion','inversiones')),
+SAVINGS_CATEGORIES = (
+    'ahorro', 'ahorro a corto plazo', 'fondo de emergencia', 'metas proximas',
+    'viajes planificados', 'compras planificadas',
 )
+BUDGET_GROUPS = (
+    ('Necesidades', 'Necesidades básicas', 'Vivienda, alimentación, vestimenta, servicios, transporte, salud y pagos mínimos obligatorios.',
+     ('vivienda', 'alimentacion', 'medicinas', 'medicina', 'salud', 'hogar', 'transporte',
+      'servicios basicos', 'vestimenta', 'necesidades', 'pagos minimos obligatorios')),
+    ('Ahorro', 'Ahorro a corto plazo / emergencia', 'Fondo de imprevistos, viajes y compras planificadas.',
+     SAVINGS_CATEGORIES),
+    ('Inversión', 'Inversión / crecimiento patrimonial', 'Aportes a largo plazo e instrumentos de inversión.',
+     ('inversion', 'aportes a largo plazo', 'instrumentos de inversion')),
+    ('Educación', 'Formación / desarrollo', 'Cursos, libros, talleres y certificaciones.',
+     ('educacion', 'formacion', 'cursos', 'libros', 'talleres', 'certificaciones')),
+    ('Diversión', 'Estilo de vida / ocio', 'Salidas, restaurantes, suscripciones y gustos personales.',
+     ('diversion', 'entretenimiento', 'ocio', 'salidas', 'restaurantes', 'suscripciones', 'gustos personales')),
+    ('Donaciones', 'Donaciones', 'Donativos y aportes a causas.',
+     ('donacion', 'donaciones')),
+)
+
 
 def normalize_category(value):
     import unicodedata
@@ -241,7 +253,7 @@ def normalize_category(value):
 
 def movement_kind(movement):
     # Savings are stored using the API's existing gasto + Ahorro representation.
-    if movement['kind'] == 'gasto' and normalize_category(movement.get('category') or '') == 'ahorro':
+    if movement['kind'] == 'gasto' and normalize_category(movement.get('category') or '') in SAVINGS_CATEGORIES:
         return 'ahorro'
     return movement['kind']
 
@@ -259,22 +271,22 @@ def savings_status(required, saved):
 
 def budget_summary(movements):
     income = sum((Decimal(str(m['amount'])) for m in movements if m['kind'] == 'ingreso' and not m.get('budget_bucket')), Decimal('0'))
-    directed = {name: Decimal('0') for name, _, _ in BUDGET_GROUPS}
+    directed = {name: Decimal('0') for name, _, _, _ in BUDGET_GROUPS}
     for m in movements:
         if m['kind'] == 'ingreso' and m.get('budget_bucket') in directed:
             directed[m['budget_bucket']] += Decimal(str(m['amount']))
-    totals = {name: Decimal('0') for name, _, _ in BUDGET_GROUPS}
+    totals = {name: Decimal('0') for name, _, _, _ in BUDGET_GROUPS}
     unclassified = Decimal('0')
     for movement in movements:
         if movement['kind'] != 'gasto': continue
         category = normalize_category(movement['category'])
-        group = next((name for name, _, aliases in BUDGET_GROUPS if category in aliases), None)
+        group = next((name for name, _, _, aliases in BUDGET_GROUPS if category in aliases), None)
         if group: totals[group] += Decimal(str(movement['amount']))
         else: unclassified += Decimal(str(movement['amount']))
     return income, totals, unclassified, directed
 
 DEFAULT_PERCENTS = {'needs': Decimal('50'), 'savings': Decimal('10'), 'donations': Decimal('10'), 'fun': Decimal('10'), 'education': Decimal('10'), 'investment': Decimal('10')}
-PERCENT_KEYS = ('needs','savings','donations','fun','education','investment')
+PERCENT_KEYS = ('needs','savings','investment','education','fun','donations')
 
 class PlanningRepository:
     def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
@@ -765,9 +777,10 @@ class Application:
         can_edit = not entry or entry['role'] != 'viewer'
         over_names = []
         near_names = []
-        for index, (name, fraction, _) in enumerate(BUDGET_GROUPS, 1):
+        for index, (name, title, examples, _) in enumerate(BUDGET_GROUPS, 1):
             key = PERCENT_KEYS[index - 1]
-            fraction = Decimal(str((self.settings or DEFAULT_PERCENTS)[key])) / Decimal('100')
+            percent = Decimal(str((self.settings or DEFAULT_PERCENTS)[key]))
+            fraction = percent / Decimal('100')
             limit = income * fraction + directed[name]
             used = totals[name]
             remaining = limit - used
@@ -775,19 +788,19 @@ class Application:
             progress = min(float(ratio * 100), 100)
             direct_button = f"<button type='button' class='direct-add' data-bucket='{escape(name, quote=True)}'>+ Agregar ingreso</button>" if can_edit else ''
             if name == 'Ahorro':
-                cards.append(f"<article class='budget-card category-{index} good'><div class='budget-head'><strong>Ahorro</strong><span>{fraction * 100:g} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Ahorro planificado según ingresos</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Ahorro registrado ${used:,.2f}</span></div>{direct_button}</article>")
+                cards.append(f"<article class='budget-card category-{index} good'><div class='budget-head'><strong>{escape(title)}</strong><span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Ahorro planificado según ingresos</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Ahorro registrado ${used:,.2f}</span></div>{direct_button}</article>")
                 continue
             if used > limit:
                 level, label = 'over', 'Límite superado'
-                over_names.append(name)
+                over_names.append(title)
             elif limit > 0 and ratio >= Decimal('0.8'):
                 level, label = 'near', 'Cerca del límite'
-                near_names.append(name)
+                near_names.append(title)
             elif limit <= 0:
                 level, label = 'empty', 'Registra ingresos'
             else:
                 level, label = 'good', 'Con margen'
-            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(name)}</strong><span>{fraction * 100:g} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
+            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(title)}</strong><span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
         element('budget-cards').innerHTML = ''.join(cards)
         alert = element('budget-alert')
         show('budget-alert', bool(over_names or near_names))
@@ -877,11 +890,19 @@ class Application:
     def sync_movement_kind(self):
         category = element('category')
         saving = element('kind').value == 'ahorro'
-        if saving:
+        selected_is_saving = normalize_category(str(category.value)) in SAVINGS_CATEGORIES
+        for group in category.querySelectorAll('optgroup'):
+            excluded = (group.id == 'saving-options') != saving
+            group.hidden = excluded
+            group.disabled = excluded
+        for option in category.querySelectorAll('[data-legacy]'):
+            excluded = (normalize_category(str(option.value)) in SAVINGS_CATEGORIES) != saving
+            option.hidden = excluded
+            option.disabled = excluded
+        if saving and not selected_is_saving:
             category.value = 'Ahorro'
-        elif category.disabled and category.value == 'Ahorro':
+        elif not saving and selected_is_saving:
             category.value = ''
-        category.disabled = saving
 
     async def change_movement_kind(self, event):
         self.sync_movement_kind()
@@ -889,7 +910,9 @@ class Application:
     async def save(self, event):
         kind = str(element('kind').value)
         description = element('description').value.strip()
-        category = 'Ahorro' if kind == 'ahorro' else element('category').value.strip()
+        category = str(element('category').value).strip()
+        if kind == 'ahorro' and normalize_category(category) not in SAVINGS_CATEGORIES:
+            raise ValueError('Elige una categoría de ahorro.')
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
         payload={'kind':'gasto' if kind == 'ahorro' else kind,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
         if self.edit_id:
@@ -920,12 +943,12 @@ class Application:
                 option = document.createElement('option')
                 option.value = category
                 option.textContent = category + ' (categoría anterior)'
+                option.setAttribute('data-legacy', '')
                 select.appendChild(option)
             element('kind').value = movement_kind(item)
             self.sync_movement_kind()
             for field,key in [('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]:
-                if field != 'category' or movement_kind(item) != 'ahorro':
-                    element(field).value = str(item[key])
+                element(field).value = str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
 
 async def main():
