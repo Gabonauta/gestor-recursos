@@ -105,3 +105,11 @@ header{display:block;margin-bottom:32px}
 .push-banner-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .push-controls { border: 1px solid #dce5dc; border-radius: 8px; padding: 9px; margin: 8px 0; }
 .push-controls button { margin-top: 6px; }
+
+/* Monthly savings status is distinct from budget spending warnings. */
+.goals-month,.goals-planned{font-size:12px}
+.goals-summary strong{display:block;margin-top:4px;font-size:18px}
+.goals-summary progress{display:block;width:100%;height:12px;margin:9px 0;accent-color:#477a57}
+.goals-message.near{color:#744a1a}
+.goals-message.met,.goals-message.over,.saving{color:#315a46}
+.goals-planned{margin-top:6px;font-weight:400}

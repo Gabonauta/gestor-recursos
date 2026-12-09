@@ -2,7 +2,7 @@
 import asyncio
 import json
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
 from html import escape
 from time import time
 from uuid import uuid4
@@ -227,7 +227,7 @@ class DashboardRepository:
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function, 'POST', headers, body)
 
 BUDGET_GROUPS = (
-    ('Necesidades', Decimal('0.50'), ('alimentacion','medicinas','medicina','salud','hogar','transporte','servicios basicos','necesidades')),
+    ('Necesidades', Decimal('0.50'), ('alimentacion','medicinas','medicina','salud','hogar','transporte','servicios basicos','vestimenta','necesidades')),
     ('Ahorro', Decimal('0.10'), ('ahorro',)),
     ('Donaciones', Decimal('0.10'), ('donacion','donaciones')),
     ('Diversión', Decimal('0.10'), ('diversion','entretenimiento','ocio')),
@@ -238,6 +238,24 @@ BUDGET_GROUPS = (
 def normalize_category(value):
     import unicodedata
     return ''.join(c for c in unicodedata.normalize('NFKD', value.strip().casefold()) if not unicodedata.combining(c))
+
+def movement_kind(movement):
+    # Savings are stored using the API's existing gasto + Ahorro representation.
+    if movement['kind'] == 'gasto' and normalize_category(movement.get('category') or '') == 'ahorro':
+        return 'ahorro'
+    return movement['kind']
+
+
+def savings_status(required, saved):
+    difference = required - saved
+    if difference < 0:
+        return 'over', f'¡Buen trabajo! Superaste el objetivo por ${-difference:,.2f}.'
+    if difference == 0:
+        return 'met', '¡Buen trabajo! Completaste el objetivo mensual.'
+    if saved >= required * Decimal('0.8'):
+        return 'near', f'¡Estás cerca! Te faltan ${difference:,.2f} para completar el objetivo mensual.'
+    return 'pending', f'Te faltan ${difference:,.2f} para completar el objetivo mensual.'
+
 
 def budget_summary(movements):
     income = sum((Decimal(str(m['amount'])) for m in movements if m['kind'] == 'ingreso' and not m.get('budget_bucket')), Decimal('0'))
@@ -304,7 +322,7 @@ class MovementNotifications:
         rows = []
         for row in sorted(self.items.values(), key=lambda item: int(item['id']), reverse=True):
             nid = str(int(row['id']))
-            label = 'Nuevo ingreso' if row['kind'] == 'ingreso' else 'Nuevo gasto'
+            label = 'Nuevo ingreso' if row['kind'] == 'ingreso' else 'Nuevo movimiento'
             when = window.Date.new(row['created_at']).toLocaleString('es-EC')
             description = escape(row.get('description') or 'Movimiento no disponible')
             space = escape(row['space'])
@@ -415,7 +433,7 @@ class MovementNotifications:
                 if movement:
                     fields = {
                         'description': movement['description'],
-                        'kind': 'Ingreso' if movement['kind'] == 'ingreso' else 'Gasto',
+                        'kind': {'ingreso': 'Ingreso', 'gasto': 'Gasto', 'ahorro': 'Ahorro'}[movement_kind(movement)],
                         'category': movement['budget_bucket'] or movement['category'],
                         'amount': f"${Decimal(movement['amount']):,.2f}",
                         'date': movement['date'],
@@ -495,7 +513,7 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -718,7 +736,7 @@ class Application:
         month, kind = element('month').value, element('filter').value
         selected = [m for m in self.movements if not month or m['occurred_on'][:7] == month]
         income = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='ingreso'), Decimal('0'))
-        expenses = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='gasto'), Decimal('0'))
+        expenses = sum((Decimal(str(m['amount'])) for m in selected if movement_kind(m)=='gasto'), Decimal('0'))
         for name, value in [('balance', income-expenses),('income', income),('expenses', expenses)]: element(name).textContent=f'${value:,.2f}'
         maximum = max(income, expenses)
         for name, value in [('income', income), ('expense', expenses)]:
@@ -727,16 +745,18 @@ class Application:
             element(name + '-chart-value').textContent = f'${value:,.2f}'
         element('comparison-chart').setAttribute('aria-label', f'Ingresos ${income:,.2f}; gastos ${expenses:,.2f}')
         self.render_budget(selected)
-        self.render_goals(selected)
-        shown = [m for m in selected if kind=='todos' or m['kind']==kind]
+        goals_month = month or date.today().isoformat()[:7]
+        self.render_goals([m for m in selected if m['occurred_on'][:7] == goals_month], goals_month)
+        shown = [m for m in selected if kind=='todos' or movement_kind(m)==kind]
         rows=[]
         entry = self.apply_dashboard_role()
         can_edit = not entry or entry['role'] != 'viewer'
         for m in shown:
-            positive = m['kind']=='ingreso'
+            movement_type = movement_kind(m)
+            amount_class, sign = {'ingreso': ('positive', '+'), 'gasto': ('negative', '−'), 'ahorro': ('saving', '')}[movement_type]
             actions = f"<button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button>" if can_edit else ""
             category_label = ('Ingreso directo: ' + m['budget_bucket']) if m.get('budget_bucket') else m['category']
-            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={'positive' if positive else 'negative'}>{'+' if positive else '−'} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
+            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={amount_class}>{sign} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
     def render_budget(self, movements):
         income, totals, unclassified, directed = budget_summary(movements)
@@ -753,6 +773,10 @@ class Application:
             remaining = limit - used
             ratio = used / limit if limit > 0 else (Decimal('2') if used > 0 else Decimal('0'))
             progress = min(float(ratio * 100), 100)
+            direct_button = f"<button type='button' class='direct-add' data-bucket='{escape(name, quote=True)}'>+ Agregar ingreso</button>" if can_edit else ''
+            if name == 'Ahorro':
+                cards.append(f"<article class='budget-card category-{index} good'><div class='budget-head'><strong>Ahorro</strong><span>{fraction * 100:g} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Ahorro planificado según ingresos</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Ahorro registrado ${used:,.2f}</span></div>{direct_button}</article>")
+                continue
             if used > limit:
                 level, label = 'over', 'Límite superado'
                 over_names.append(name)
@@ -763,7 +787,6 @@ class Application:
                 level, label = 'empty', 'Registra ingresos'
             else:
                 level, label = 'good', 'Con margen'
-            direct_button = f"<button type='button' class='direct-add' data-bucket='{escape(name, quote=True)}'>+ Agregar ingreso</button>" if can_edit else ''
             cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(name)}</strong><span>{fraction * 100:g} %</span></div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
         element('budget-cards').innerHTML = ''.join(cards)
         alert = element('budget-alert')
@@ -777,9 +800,8 @@ class Application:
         show('budget-unclassified', unclassified > 0)
         element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
 
-    def render_goals(self, movements):
-        from decimal import ROUND_UP
-        _, totals, _, _ = budget_summary(movements)
+    def render_goals(self, movements, month):
+        ordinary, totals, _, directed = budget_summary(movements)
         cards = []
         required = Decimal('0')
         for goal in self.goals:
@@ -792,13 +814,19 @@ class Application:
         if not self.goals:
             element('goals-summary').textContent = 'Sin objetivos registrados. Agrega tu primera meta.'
             return
-        ordinary, _, _, directed = budget_summary(movements)
         percentage = Decimal(str((self.settings or DEFAULT_PERCENTS)['savings'])) / Decimal('100')
-        available = ordinary * percentage + directed['Ahorro']
+        planned = ordinary * percentage + directed['Ahorro']
         saved = totals['Ahorro']
-        difference = available - required
-        comparison = f'Faltan ${abs(difference):,.2f} en el presupuesto de ahorro mensual.' if difference < 0 else f'El presupuesto de ahorro cubre las metas; sobran ${difference:,.2f}.'
-        element('goals-summary').textContent = f'Ahorro requerido: ${required:,.2f} / mes · Presupuesto de ahorro del período: ${available:,.2f} · Ahorro registrado: ${saved:,.2f}. {comparison}'
+        state, message = savings_status(required, saved)
+        ratio = min(saved / required * 100, Decimal('100'))
+        year, _, month_number = month.partition('-')
+        element('goals-summary').innerHTML = (
+            f"<div class='goals-month'>META MENSUAL · {escape(month_number)}/{escape(year)}</div>"
+            f"<strong>${saved:,.2f} ahorrados de ${required:,.2f}</strong>"
+            f"<progress value='{ratio:.2f}' max='100' aria-label='Avance de la meta mensual'></progress>"
+            f"<div class='goals-message {state}'>{message}</div>"
+            f"<div class='goals-planned'>Ahorro planificado según ingresos: ${planned:,.2f}</div>"
+        )
 
     async def add_goal(self, event):
         description = element('goal-description').value.strip()
@@ -846,10 +874,24 @@ class Application:
         if payload['dashboard_id']:
             asyncio.create_task(self.notifications.refresh())
 
+    def sync_movement_kind(self):
+        category = element('category')
+        saving = element('kind').value == 'ahorro'
+        if saving:
+            category.value = 'Ahorro'
+        elif category.disabled and category.value == 'Ahorro':
+            category.value = ''
+        category.disabled = saving
+
+    async def change_movement_kind(self, event):
+        self.sync_movement_kind()
+
     async def save(self, event):
-        description, category = element('description').value.strip(), element('category').value.strip()
+        kind = str(element('kind').value)
+        description = element('description').value.strip()
+        category = 'Ahorro' if kind == 'ahorro' else element('category').value.strip()
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
-        payload={'kind':element('kind').value,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
+        payload={'kind':'gasto' if kind == 'ahorro' else kind,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
         if self.edit_id:
             original = next((m for m in self.movements if int(m['id']) == self.edit_id), None)
             if original and original.get('budget_bucket') and payload['kind'] == 'ingreso': payload['budget_bucket'] = original['budget_bucket']
@@ -859,7 +901,7 @@ class Application:
         if is_new and payload['dashboard_id']:
             asyncio.create_task(self.notifications.refresh())
     async def cancel(self,event):
-        self.edit_id=None; element('movement-form').reset(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
+        self.edit_id=None; element('movement-form').reset(); self.sync_movement_kind(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
     async def row_action(self,event):
         target=event.target
         action=target.getAttribute('data-action')
@@ -879,7 +921,11 @@ class Application:
                 option.value = category
                 option.textContent = category + ' (categoría anterior)'
                 select.appendChild(option)
-            for field,key in [('kind','kind'),('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]: element(field).value=str(item[key])
+            element('kind').value = movement_kind(item)
+            self.sync_movement_kind()
+            for field,key in [('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]:
+                if field != 'category' or movement_kind(item) != 'ahorro':
+                    element(field).value = str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
 
 async def main():
