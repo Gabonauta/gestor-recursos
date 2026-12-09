@@ -2,7 +2,7 @@
 import asyncio
 import json
 from datetime import date
-from decimal import Decimal, ROUND_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_UP
 from html import escape
 from time import time
 from uuid import uuid4
@@ -814,7 +814,7 @@ class Application:
         element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
 
     def render_goals(self, movements, month):
-        ordinary, totals, _, directed = budget_summary(movements)
+        ordinary, totals, _, _ = budget_summary(movements)
         cards = []
         required = Decimal('0')
         for goal in self.goals:
@@ -827,9 +827,10 @@ class Application:
         if not self.goals:
             element('goals-summary').textContent = 'Sin objetivos registrados. Agrega tu primera meta.'
             return
-        percentage = Decimal(str((self.settings or DEFAULT_PERCENTS)['savings'])) / Decimal('100')
-        planned = ordinary * percentage + directed['Ahorro']
-        saved = totals['Ahorro']
+        percent = Decimal(str((self.settings or DEFAULT_PERCENTS)['savings']))
+        automatic = (ordinary * percent / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        extras = totals['Ahorro']
+        saved = automatic + extras
         state, message = savings_status(required, saved)
         ratio = min(saved / required * 100, Decimal('100'))
         year, _, month_number = month.partition('-')
@@ -838,7 +839,8 @@ class Application:
             f"<strong>${saved:,.2f} ahorrados de ${required:,.2f}</strong>"
             f"<progress value='{ratio:.2f}' max='100' aria-label='Avance de la meta mensual'></progress>"
             f"<div class='goals-message {state}'>{message}</div>"
-            f"<div class='goals-planned'>Ahorro planificado según ingresos: ${planned:,.2f}</div>"
+            f"<div class='goals-planned'>Automático ({percent.normalize():f} % de ingresos generales): ${automatic:,.2f}"
+            f" · Aportes extra registrados: ${extras:,.2f}</div>"
         )
 
     async def add_goal(self, event):
