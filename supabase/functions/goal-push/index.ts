@@ -75,14 +75,23 @@ async function dispatch(job: Job, vapid: { subject: string; publicKey: string; p
 
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response(null, { status: 405 });
+  const dispatch = req.headers.get("x-goal-dispatch") ?? "";
   const secret = Deno.env.get("GOAL_PUSH_DISPATCH_SECRET") ?? "";
-  if (secret.length < 32 || !matchesSecret(secret, req.headers.get("x-goal-dispatch") ?? "")) {
-    return new Response(null, { status: 401 });
-  }
-  const subject = Deno.env.get("GOAL_PUSH_VAPID_SUBJECT") ?? "";
-  const publicKey = Deno.env.get("GOAL_PUSH_VAPID_PUBLIC") ?? "";
-  const privateKey = Deno.env.get("GOAL_PUSH_VAPID_PRIVATE") ?? "";
   try {
+    let settings: { subject: string; publicKey: string; privateKey: string } | null;
+    if (secret) {
+      if (secret.length < 32 || !matchesSecret(secret, dispatch)) return new Response(null, { status: 401 });
+      settings = {
+        subject: Deno.env.get("GOAL_PUSH_VAPID_SUBJECT") ?? "",
+        publicKey: Deno.env.get("GOAL_PUSH_VAPID_PUBLIC") ?? "",
+        privateKey: Deno.env.get("GOAL_PUSH_VAPID_PRIVATE") ?? "",
+      };
+    } else {
+      if (!/^[a-f0-9]{64}$/.test(dispatch)) return new Response(null, { status: 401 });
+      settings = await rpc("goal_push_runtime_config", { dispatch });
+      if (!settings) return new Response(null, { status: 401 });
+    }
+    const { subject, publicKey, privateKey } = settings;
     // Fail before claiming jobs if a release forgot to configure the sender.
     webpush.setVapidDetails(subject, publicKey, privateKey);
     const jobs = await rpc("goal_claim_push", {}) as Job[];

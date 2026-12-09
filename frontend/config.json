@@ -1,5 +1,6 @@
 {
   "supabase_url": "https://apzpxrgocezlhjihthci.supabase.co",
   "supabase_publishable_key": "sb_publishable_dJTqiWgHShOO0XSrFicT4w_acinWkMF",
-  "api_url": "https://gestor-recursos.onrender.com"
+  "api_url": "https://gestor-recursos.onrender.com",
+  "web_push_vapid_public_key": "BDaARs9el6n8iSzHbSRFub6JxwFCOt7VXXtQ--tbYY_NjrNYeFBVRCtKJ-gBRFY9dEJb9QTuKcRu2nfXC0lcuJ8"
 }

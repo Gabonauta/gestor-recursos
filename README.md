@@ -76,7 +76,7 @@ pueden bloquear el aviso.
 
 1. Aplica la migración `20261209173000_goal_web_push.sql` después de la de
    notificaciones. La migración no activa cron ni envía mensajes por sí sola.
-2. Genera una pareja de claves VAPID con una herramienta de confianza en un
+2. Aplica también `20261209173500_goal_push_vault.sql` si vas a gestionar los secretos del envío con Vault. Genera una pareja de claves VAPID con una herramienta de confianza en un
    entorno privado. Configura como secretos de la Edge Function
    `GOAL_PUSH_VAPID_PRIVATE`, `GOAL_PUSH_VAPID_PUBLIC`,
    `GOAL_PUSH_VAPID_SUBJECT` (contacto en formato `mailto:`) y
@@ -88,7 +88,12 @@ pueden bloquear el aviso.
    `goal_push_dispatch_secret` (el mismo secreto de envío). Habilita
    `pg_cron` y `pg_net` y ejecuta `supabase/deploy/enable_goal_push.sql`.
    El cron revisa la cola cada minuto y solo llama a la Edge Function si hay
-   trabajo. Cada solicitud procesa hasta 20 destinos; una suscripción fallida
+   trabajo. Si no usas variables de entorno para la función, registra también
+   en Vault `goal_push_vapid_subject`, `goal_push_vapid_public` y
+   `goal_push_vapid_private`; en ese modo el secreto de despacho debe tener
+   64 caracteres hexadecimales aleatorios. La función solo consulta estos
+   valores mediante un RPC limitado al rol de servidor.
+   Cada solicitud procesa hasta 20 destinos; una suscripción fallida
    tiene hasta 4 intentos y una caducada se desactiva.
 4. Agrega **solo** la clave VAPID pública como `web_push_vapid_public_key`
    en `frontend/config.json`, publica el frontend y prueba con dos cuentas en
