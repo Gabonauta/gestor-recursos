@@ -4,7 +4,9 @@ import json
 from datetime import date
 from decimal import Decimal
 from html import escape
-from js import AbortController, Object, document, sessionStorage, window
+from time import time
+from uuid import uuid4
+from js import AbortController, Object, document, localStorage, window
 from pyodide.ffi import create_proxy, to_js
 from pyodide.http import pyfetch
 
@@ -72,12 +74,67 @@ class HttpClient:
             raise RequestError(str(message), status=status, code=details.get('error_code') or details.get('code'))
         return data
 
+SESSION_KEY = 'goal.gestor-recursos.auth.v1'
+INVALID_REFRESH = {
+    'refresh_token_not_found', 'refresh_token_already_used', 'session_not_found',
+    'session_expired', 'user_not_found', 'user_banned', 'invalid_grant',
+}
+
+
 class AuthService:
-    def __init__(self, http, config): self.http, self.config = http, config
-    async def login(self, email, password, signup=False):
-        path = '/auth/v1/signup' if signup else '/auth/v1/token?grant_type=password'
+    def __init__(self, http, config):
+        self.http, self.config = http, config
+        self.lock = asyncio.Lock()
+        self.scope = None
+        self.on_end = lambda: None
+        self.on_token = lambda token: None
+
+    def saved(self):
         try:
-            return await self.http.request(self.config['supabase_url'].rstrip('/') + path, 'POST', {'apikey': self.config['supabase_publishable_key'], 'Content-Type':'application/json'}, {'email':email,'password':password})
+            return json.loads(str(localStorage.getItem(SESSION_KEY) or 'null'))
+        except ValueError:
+            return None
+
+    def session(self):
+        record = self.saved()
+        if not isinstance(record, dict) or not all(record.get(key) for key in
+                ('id', 'access_token', 'refresh_token', 'expires_at')):
+            return None
+        return record if self.scope in (None, record['id']) else None
+
+    def retain(self, data, scope):
+        try:
+            record = {'id': scope, 'access_token': data['access_token'],
+                      'refresh_token': data['refresh_token'],
+                      'expires_at': int(data.get('expires_at') or (time() + int(data['expires_in'])))}
+            if not all(isinstance(record[key], str) and record[key]
+                       for key in ('access_token', 'refresh_token')):
+                raise ValueError
+        except (AttributeError, TypeError, KeyError, ValueError):
+            raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.') from None
+        localStorage.setItem(SESSION_KEY, json.dumps(record))
+        self.scope = scope
+        self.on_token(record['access_token'])
+        return record['access_token']
+
+    def forget(self):
+        record = self.session()
+        if record:
+            localStorage.removeItem(SESSION_KEY)
+        self.scope = None
+        return record
+
+    async def auth_request(self, path, body=None, token=None):
+        headers = {'apikey': self.config['supabase_publishable_key'], 'Content-Type': 'application/json'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        return await self.http.request(self.config['supabase_url'].rstrip('/') + '/auth/v1/' + path,
+                                       'POST', headers, body)
+
+    async def login(self, email, password, signup=False):
+        path = 'signup' if signup else 'token?grant_type=password'
+        try:
+            return await self.auth_request(path, {'email': email, 'password': password})
         except RequestError as exc:
             if not signup and exc.code == 'invalid_credentials':
                 raise ValueError('El correo o la contraseña no son correctos.') from None
@@ -85,17 +142,85 @@ class AuthService:
                 raise ValueError('Confirma tu correo antes de iniciar sesión.') from None
             raise
 
+    async def access_token(self):
+        record = self.session()
+        if not record:
+            raise ValueError('Inicia sesión para continuar.')
+        self.scope = record['id']
+        if record['expires_at'] > time() + 60:
+            return record['access_token']
+
+        async def refresh(_lock=None):
+            latest = self.session()
+            if not latest:
+                raise ValueError('Inicia sesión para continuar.')
+            if latest['expires_at'] > time() + 60:
+                return latest['access_token']
+            try:
+                data = await self.auth_request('token?grant_type=refresh_token',
+                                               {'refresh_token': latest['refresh_token']})
+            except RequestError as exc:
+                # Network errors and rate limits must not discard credentials.
+                if exc.code not in INVALID_REFRESH:
+                    raise
+                if self.session() == latest:
+                    self.forget()
+                    self.on_end()
+                raise ValueError('Tu sesión expiró. Vuelve a iniciar sesión.') from None
+            if self.session() != latest:
+                raise ValueError('La sesión cambió. Vuelve a abrir Goal.')
+            return self.retain(data, latest['id'])
+
+        # Supabase rotates refresh tokens. Serialize refresh across installed app and tabs.
+        browser_locks = getattr(window.navigator, 'locks', None)
+        if browser_locks:
+            failure = None
+            task = None
+            controller = AbortController.new()
+
+            async def under_lock(lock):
+                nonlocal failure, task
+                try:
+                    task = asyncio.create_task(refresh(lock))
+                    return await task
+                except Exception as exc:
+                    # Keep the Python exception type outside the JS Promise.
+                    failure = exc
+                    return None
+
+            callback = create_proxy(under_lock)
+            options = to_js({'signal': controller.signal}, dict_converter=Object.fromEntries)
+            try:
+                token = await browser_locks.request(SESSION_KEY, options, callback)
+                if failure:
+                    raise failure
+                return str(token)
+            finally:
+                controller.abort()
+                if task and not task.done():
+                    task.cancel()
+                callback.destroy()
+        async with self.lock:
+            return await refresh()
+
+    async def revoke(self, record):
+        if record and record['expires_at'] > time():
+            try:
+                await self.auth_request('logout?scope=local', token=record['access_token'])
+            except RequestError:
+                pass
+
 class MovementRepository:
-    def __init__(self, http, config): self.http, self.config = http, config
+    def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
     async def request(self, path='', method='GET', body=None, dashboard_id=None):
-        token = sessionStorage.getItem('claro_token')
+        token = await self.auth.access_token()
         suffix = ('?dashboard_id=' + dashboard_id) if dashboard_id else ''
         return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix, method, {'Authorization': 'Bearer ' + str(token), 'Content-Type':'application/json'}, body)
 
 class DashboardRepository:
-    def __init__(self, http, config): self.http, self.config = http, config
+    def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
     async def rpc(self, function, body):
-        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + str(sessionStorage.getItem('claro_token')), 'Content-Type': 'application/json'}
+        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + await self.auth.access_token(), 'Content-Type': 'application/json'}
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function, 'POST', headers, body)
 
 BUDGET_GROUPS = (
@@ -131,9 +256,9 @@ DEFAULT_PERCENTS = {'needs': Decimal('50'), 'savings': Decimal('10'), 'donations
 PERCENT_KEYS = ('needs','savings','donations','fun','education','investment')
 
 class PlanningRepository:
-    def __init__(self, http, config): self.http, self.config = http, config
+    def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
     async def request(self, table, dashboard_id, method='GET', body=None, row_id=None):
-        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + str(sessionStorage.getItem('claro_token')), 'Content-Type': 'application/json', 'Prefer': 'return=representation'}
+        headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + await self.auth.access_token(), 'Content-Type': 'application/json', 'Prefer': 'return=representation'}
         scope = 'eq.' + dashboard_id if dashboard_id else 'is.null'
         path = table if method == 'POST' else table + ('?id=eq.' + row_id if row_id else '?dashboard_id=' + scope)
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/' + path, method, headers, body)
@@ -319,10 +444,10 @@ class Application:
         self.config = config
         http = HttpClient()
         self.auth = AuthService(http, config)
-        self.repo = MovementRepository(http, config)
-        self.dashboards = DashboardRepository(http, config)
+        self.repo = MovementRepository(http, config, self.auth)
+        self.dashboards = DashboardRepository(http, config, self.auth)
         self.notifications = MovementNotifications(self.dashboards)
-        self.planning = PlanningRepository(http, config)
+        self.planning = PlanningRepository(http, config, self.auth)
         self.goals = []
         self.settings = None
         self.dashboard_list = []
@@ -331,6 +456,8 @@ class Application:
         self.edit_id = None
         self.proxies = []
         self.auth_busy = False
+        self.authenticated_session = False
+        self.auth.on_end = self.session_ended
     def bind(self, name, event, callback):
         def invoke(e):
             e.preventDefault()
@@ -371,11 +498,25 @@ class Application:
         element('month').value = date.today().isoformat()[:7]
         window.goalBoot.finish()
         self.authenticated(False)
-        if sessionStorage.getItem('claro_token'):
+        def sync_session(event):
+            if event.key not in (None, SESSION_KEY) or not self.authenticated_session:
+                return
+            record = self.auth.session()
+            if not record:
+                self.session_ended()
+            else:
+                self.update_push_token(record['access_token'])
+
+        self.auth.on_token = self.update_push_token
+        listener = create_proxy(sync_session)
+        self.proxies.append(listener)
+        window.addEventListener('storage', listener)
+        if self.auth.session():
             await self.restore_session()
         else:
             notice('')
     def authenticated(self, value):
+        self.authenticated_session = value
         show('auth', not value); show('app', value); show('logout', value); show('header-space-controls', value)
         self.notifications.set_active(value)
     def set_auth_busy(self, busy):
@@ -385,14 +526,12 @@ class Application:
             element(name).disabled = busy
     async def open_session(self):
         progress('Cargando tu espacio…')
-        try:
-            await self.load_dashboards()
-            await self.load()
-        except RequestError as exc:
-            if exc.status == 401:
-                sessionStorage.removeItem('claro_token')
-                raise ValueError('Tu sesión expiró. Vuelve a iniciar sesión.') from None
-            raise
+        await self.auth.access_token()
+        await self.load_dashboards()
+        await self.load()
+        record = self.auth.session()
+        if not record:
+            raise ValueError('La sesión cambió. Vuelve a abrir Goal.')
         self.authenticated(True)
         element('password').value = ''
         notice('')
@@ -403,7 +542,7 @@ class Application:
                 'vapidKey': self.config.get('web_push_vapid_public_key', ''),
             }
             window.goalPush.start(to_js(settings, dict_converter=Object.fromEntries),
-                                  sessionStorage.getItem('claro_token'))
+                                  record['access_token'])
         asyncio.create_task(self.notifications.follow_push())
     async def run_auth(self, credentials=None, signup=False):
         if self.auth_busy: return
@@ -418,7 +557,6 @@ class Application:
 
         async def attempt():
             if credentials:
-                sessionStorage.removeItem('claro_token')
                 data = await self.auth.login(*credentials, signup=signup)
                 if not isinstance(data, dict):
                     raise ValueError('No pudimos verificar la respuesta de inicio de sesión. Vuelve a intentar.')
@@ -428,7 +566,7 @@ class Application:
                         notice('Revisa tu correo y confirma tu cuenta antes de iniciar sesión.')
                         return
                     raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.')
-                sessionStorage.setItem('claro_token', token)
+                self.auth.retain(data, uuid4().hex)
                 element('password').value = ''
             await self.open_session()
 
@@ -437,13 +575,13 @@ class Application:
             await asyncio.wait_for(attempt(), timeout=35)
         except TimeoutError:
             notice('Goal tardó demasiado en responder. Vuelve a intentar.', True)
-            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+            show('retry-session', bool(self.auth.session()))
         except ValueError as exc:
             notice(str(exc), True)
-            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+            show('retry-session', bool(self.auth.session()))
         except Exception:
             notice('No pudimos abrir Goal. Vuelve a intentar.', True)
-            show('retry-session', bool(sessionStorage.getItem('claro_token')))
+            show('retry-session', bool(self.auth.session()))
         finally:
             slow.cancel()
             progress()
@@ -455,10 +593,22 @@ class Application:
         await self.run_auth((email, password), signup)
     async def login(self, event): await self.do_auth()
     async def signup(self, event): await self.do_auth(True)
-    async def logout(self, event):
+    def update_push_token(self, token):
         if getattr(window, 'goalPush', None):
-            window.goalPush.stop()
-        sessionStorage.removeItem('claro_token'); self.movements=[]; self.authenticated(False); notice('Sesión cerrada.')
+            window.goalPush.updateToken(token)
+
+    def session_ended(self, revoke_push=False):
+        if getattr(window, 'goalPush', None):
+            window.goalPush.stop(revoke_push)
+        self.movements = []
+        self.authenticated(False)
+        notice('Sesión cerrada.')
+
+    async def logout(self, event):
+        record = self.auth.forget()
+        self.session_ended(revoke_push=True)
+        asyncio.create_task(self.auth.revoke(record))
+
     async def load_dashboards(self, selected=None):
         self.dashboard_list = await self.dashboards.rpc('list_my_dashboards', {})
         options = ["<option value=''>Personal</option>"]

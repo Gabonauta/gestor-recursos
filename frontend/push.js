@@ -145,14 +145,17 @@
       message('Los avisos del sistema no están disponibles en este dispositivo por ahora.');
     }
   }
-  function stop() {
+  function updateToken(token) {
+    if (state) state.token = token;
+  }
+  function stop(revoke = true) {
     const previous = state;
     revision += 1;
     state = null;
     setHidden(banner, true);
     setHidden(el('push-controls'), true);
     // Closing the app preserves the subscription; signing out explicitly removes it.
-    if (previous?.enabled) void remove(previous).catch(() => {});
+    if (revoke && previous?.enabled) void remove(previous).catch(() => {});
   }
   el('push-banner-enable').addEventListener('click', enable);
   el('push-banner-dismiss').addEventListener('click', () => {
@@ -160,5 +163,5 @@
     setHidden(banner, true);
   });
   toggle.addEventListener('click', () => state?.enabled ? disable() : enable());
-  window.goalPush = { start, stop };
+  window.goalPush = { start, stop, updateToken };
 })();
