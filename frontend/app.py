@@ -138,12 +138,171 @@ class PlanningRepository:
         path = table if method == 'POST' else table + ('?id=eq.' + row_id if row_id else '?dashboard_id=' + scope)
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/' + path, method, headers, body)
 
+class MovementNotifications:
+    def __init__(self, dashboards):
+        self.dashboards = dashboards
+        self.lock = asyncio.Lock()
+        self.task = None
+        self.version = 0
+        self.items = {}
+        self.cursor = None
+        self.more_loaded = False
+        self.unread = 0
+
+    def set_active(self, active):
+        self.version += 1
+        if self.task:
+            self.task.cancel()
+        self.items.clear()
+        self.cursor = None
+        self.more_loaded = False
+        self.unread = 0
+        self.render()
+        element('notification-widget').open = False
+        if element('notification-dialog').open:
+            element('notification-dialog').close()
+        show('notification-widget', active)
+        self.task = asyncio.create_task(self.watch()) if active else None
+
+    def render(self):
+        count = self.unread
+        show('notification-count', count > 0)
+        element('notification-count').textContent = '99+' if count > 99 else str(count)
+        element('notification-toggle').setAttribute(
+            'aria-label', f'Notificaciones: {count} sin leer' if count else 'Notificaciones')
+        # Keep focus on the existing notice if a background refresh replaces its button.
+        focused = document.activeElement
+        restore_id = focused.getAttribute('data-notification-id') if focused else None
+        rows = []
+        for row in sorted(self.items.values(), key=lambda item: int(item['id']), reverse=True):
+            nid = str(int(row['id']))
+            label = 'Nuevo ingreso' if row['kind'] == 'ingreso' else 'Nuevo gasto'
+            when = window.Date.new(row['created_at']).toLocaleString('es-EC')
+            description = escape(row.get('description') or 'Movimiento no disponible')
+            space = escape(row['space'])
+            unread = '' if row['is_read'] else '<span class="notification-unread">Sin leer</span>'
+            rows.append(f'<li><button type="button" class="notification-item" data-notification-id="{nid}">'
+                        f'<strong>{label}</strong> {unread}<span>{description}</span>'
+                        f'<small>{space} · {escape(str(when))}</small></button></li>')
+        element('notification-list').innerHTML = ''.join(rows)
+        if restore_id and restore_id.isdigit():
+            replacement = element('notification-list').querySelector(f'[data-notification-id="{restore_id}"]')
+            if replacement:
+                replacement.focus()
+        show('notification-more', self.cursor is not None)
+
+    def status(self, message):
+        element('notification-status').textContent = message
+        show('notification-status', bool(message))
+
+    async def refresh(self, older=False, interactive=False):
+        version = self.version
+        if self.task is None:
+            return
+        async with self.lock:
+            if version != self.version or (older and self.cursor is None):
+                return
+            if interactive:
+                self.status('Cargando notificaciones…')
+            element('notification-more').disabled = True
+            try:
+                data = await self.dashboards.rpc('goal_notifications', {'before_id': self.cursor if older else None})
+                if version != self.version:
+                    return
+                if not older and (interactive or not element('notification-widget').open):
+                    self.items.clear()
+                    self.more_loaded = False
+                self.items.update((item['id'], item) for item in data['items'])
+                if older or not self.more_loaded:
+                    self.cursor = data['next_id']
+                if older:
+                    self.more_loaded = True
+                else:
+                    self.unread = int(data['unread'])
+                self.render()
+                self.status('' if self.items else 'No hay notificaciones todavía.')
+            except Exception:
+                if version == self.version and interactive:
+                    self.status('No pudimos cargar las notificaciones. Vuelve a abrir la campana para reintentar.')
+            finally:
+                if version == self.version:
+                    element('notification-more').disabled = False
+
+    async def watch(self):
+        while True:
+            if not document.hidden:
+                await self.refresh()
+            await asyncio.sleep(30)
+
+    async def toggle(self, event):
+        if element('notification-widget').open:
+            await self.refresh(interactive=True)
+
+    async def older(self, event):
+        await self.refresh(older=True, interactive=True)
+
+    async def open(self, event):
+        button = event.target.closest('[data-notification-id]')
+        if not button or button.disabled:
+            return
+        nid = str(button.getAttribute('data-notification-id'))
+        version = self.version
+        button.disabled = True
+        async with self.lock:
+            try:
+                if version != self.version:
+                    return
+                data = await self.dashboards.rpc('open_goal_notification', {'notice_id': nid})
+                if version != self.version:
+                    return
+                if not data:
+                    self.items.pop(nid, None)
+                    self.render()
+                    self.status('Ya no tienes acceso a esta notificación.')
+                    return
+                if nid in self.items and not self.items[nid]['is_read']:
+                    self.items[nid]['is_read'] = True
+                    self.unread = max(0, self.unread - 1)
+                self.render()
+                element('notification-widget').open = False
+                dialog = element('notification-dialog')
+                element('notification-detail-space').textContent = data['space']
+                movement = data['movement']
+                show('notification-fields', bool(movement))
+                show('notification-missing', not movement)
+                if movement:
+                    fields = {
+                        'description': movement['description'],
+                        'kind': 'Ingreso' if movement['kind'] == 'ingreso' else 'Gasto',
+                        'category': movement['budget_bucket'] or movement['category'],
+                        'amount': f"${Decimal(movement['amount']):,.2f}",
+                        'date': movement['date'],
+                    }
+                    for key, value in fields.items():
+                        element('notification-detail-' + key).textContent = value
+                if not dialog.open:
+                    dialog.showModal()
+            except Exception:
+                if version == self.version:
+                    self.status('No pudimos abrir el movimiento. Intenta nuevamente.')
+            finally:
+                button.disabled = False
+
+    async def close(self, event):
+        element('notification-dialog').close()
+
+    async def restore_focus(self, event):
+        if self.task is not None:
+            element('notification-toggle').focus()
+
+
 class Application:
     def __init__(self, config):
         http = HttpClient()
         self.auth = AuthService(http, config)
         self.repo = MovementRepository(http, config)
         self.dashboards = DashboardRepository(http, config)
+        self.notifications = MovementNotifications(self.dashboards)
         self.planning = PlanningRepository(http, config)
         self.goals = []
         self.settings = None
@@ -164,6 +323,29 @@ class Application:
         try: await callback(event)
         except Exception as exc: notice(str(exc), True)
     async def start(self):
+        def dismiss(event):
+            widget = element('notification-widget')
+            if not widget.open:
+                return
+            if event.type == 'keydown':
+                if event.key == 'Escape':
+                    widget.open = False
+                    element('notification-toggle').focus()
+            elif not widget.contains(event.target):
+                widget.open = False
+
+        dismiss_proxy = create_proxy(dismiss)
+        self.proxies.append(dismiss_proxy)
+        document.addEventListener('click', dismiss_proxy)
+        document.addEventListener('keydown', dismiss_proxy)
+        for name, event, callback in (
+            ('notification-widget', 'toggle', self.notifications.toggle),
+            ('notification-more', 'click', self.notifications.older),
+            ('notification-list', 'click', self.notifications.open),
+            ('notification-detail-close', 'click', self.notifications.close),
+            ('notification-dialog', 'close', self.notifications.restore_focus),
+        ):
+            self.bind(name, event, callback)
         for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
@@ -176,6 +358,7 @@ class Application:
             notice('')
     def authenticated(self, value):
         show('auth', not value); show('app', value); show('logout', value); show('header-space-controls', value)
+        self.notifications.set_active(value)
     def set_auth_busy(self, busy):
         self.auth_busy = busy
         element('auth-form').setAttribute('aria-busy', 'true' if busy else 'false')
@@ -467,6 +650,8 @@ class Application:
         element('direct-date').value = date.today().isoformat()
         await self.load()
         notice('Ingreso directo agregado a la categoría seleccionada.')
+        if payload['dashboard_id']:
+            asyncio.create_task(self.notifications.refresh())
 
     async def save(self, event):
         description, category = element('description').value.strip(), element('category').value.strip()
@@ -475,8 +660,11 @@ class Application:
         if self.edit_id:
             original = next((m for m in self.movements if int(m['id']) == self.edit_id), None)
             if original and original.get('budget_bucket') and payload['kind'] == 'ingreso': payload['budget_bucket'] = original['budget_bucket']
+        is_new = self.edit_id is None
         await self.repo.request('/'+str(self.edit_id) if self.edit_id else '', 'PATCH' if self.edit_id else 'POST', payload)
         await self.cancel(None); await self.load(); notice('Movimiento guardado correctamente.')
+        if is_new and payload['dashboard_id']:
+            asyncio.create_task(self.notifications.refresh())
     async def cancel(self,event):
         self.edit_id=None; element('movement-form').reset(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
     async def row_action(self,event):

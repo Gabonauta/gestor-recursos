@@ -48,3 +48,13 @@ Sube el proyecto a la rama `main` de un repositorio. En **Settings → Pages →
 `frontend/app.py`: interfaz y cliente; `backend/main.py`: API y repositorio; `supabase/schema.sql`: tabla y políticas; `.github/workflows/pages.yml`: publicación.
 
 API desplegada en Render: https://gestor-recursos.onrender.com/health
+
+### Notificaciones de espacios compartidos
+
+Antes de publicar el frontend de notificaciones, aplica
+`supabase/migrations/20261209_movement_notifications.sql` en Supabase, después
+de las migraciones anteriores de espacios, objetivos y presupuesto. No se
+requieren cambios en Render. Solo las inserciones posteriores a la migración
+en espacios compartidos generan avisos. Los miembros actuales (incluidos los
+lectores) tienen acceso al historial de su espacio y cada uno conserva su
+propio estado de lectura. No se crean avisos para movimientos personales.
