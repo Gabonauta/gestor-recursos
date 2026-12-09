@@ -112,7 +112,10 @@ class AuthService:
                 raise ValueError
         except (AttributeError, TypeError, KeyError, ValueError):
             raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.') from None
-        localStorage.setItem(SESSION_KEY, json.dumps(record))
+        try:
+            localStorage.setItem(SESSION_KEY, json.dumps(record))
+        except Exception:
+            raise ValueError('El navegador no permitió guardar la sesión. Revisa los permisos de almacenamiento de Goal.') from None
         self.scope = scope
         self.on_token(record['access_token'])
         return record['access_token']
@@ -492,12 +495,14 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
         window.goalBoot.finish()
-        self.authenticated(False)
+        has_saved_session = bool(self.auth.session())
+        self.authenticated(False, restoring=has_saved_session)
+
         def sync_session(event):
             if event.key not in (None, SESSION_KEY) or not self.authenticated_session:
                 return
@@ -511,18 +516,20 @@ class Application:
         listener = create_proxy(sync_session)
         self.proxies.append(listener)
         window.addEventListener('storage', listener)
-        if self.auth.session():
+        if has_saved_session:
             await self.restore_session()
         else:
             notice('')
-    def authenticated(self, value):
+    def authenticated(self, value, *, restoring=False):
         self.authenticated_session = value
-        show('auth', not value); show('app', value); show('logout', value); show('header-space-controls', value)
+        show('auth', not value and not restoring)
+        show('session-recovery', False)
+        show('app', value); show('logout', value); show('header-space-controls', value)
         self.notifications.set_active(value)
     def set_auth_busy(self, busy):
         self.auth_busy = busy
         element('auth-form').setAttribute('aria-busy', 'true' if busy else 'false')
-        for name in ('email', 'password', 'signin', 'signup', 'retry-session'):
+        for name in ('email', 'password', 'signin', 'signup', 'retry-session', 'restore-logout'):
             element(name).disabled = busy
     async def open_session(self):
         progress('Cargando tu espacio…')
@@ -547,7 +554,9 @@ class Application:
     async def run_auth(self, credentials=None, signup=False):
         if self.auth_busy: return
         self.set_auth_busy(True)
-        show('retry-session', False)
+        show('session-recovery', False)
+        if not credentials:
+            show('auth', False)
         notice('')
         progress('Creando cuenta…' if signup else 'Iniciando sesión…' if credentials else 'Restaurando tu sesión…')
 
@@ -568,6 +577,9 @@ class Application:
                     raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.')
                 self.auth.retain(data, uuid4().hex)
                 element('password').value = ''
+                show('auth', False)
+                if getattr(window, 'goalPwa', None):
+                    window.goalPwa.preserveStorage()
             await self.open_session()
 
         slow = asyncio.create_task(mark_slow())
@@ -575,16 +587,17 @@ class Application:
             await asyncio.wait_for(attempt(), timeout=35)
         except TimeoutError:
             notice('Goal tardó demasiado en responder. Vuelve a intentar.', True)
-            show('retry-session', bool(self.auth.session()))
         except ValueError as exc:
             notice(str(exc), True)
-            show('retry-session', bool(self.auth.session()))
         except Exception:
             notice('No pudimos abrir Goal. Vuelve a intentar.', True)
-            show('retry-session', bool(self.auth.session()))
         finally:
             slow.cancel()
             progress()
+            if not self.authenticated_session:
+                saved = bool(self.auth.session())
+                show('auth', not saved)
+                show('session-recovery', saved)
             self.set_auth_busy(False)
     async def restore_session(self, event=None): await self.run_auth()
     async def do_auth(self, signup=False):
