@@ -814,7 +814,7 @@ class Application:
         element('budget-unclassified').textContent = f'Hay ${unclassified:,.2f} en gastos sin clasificar. Edita su categoría para incluirlos en el plan.' if unclassified else ''
 
     def render_goals(self, movements, month):
-        ordinary, totals, _, _ = budget_summary(movements)
+        ordinary, totals, _, directed = budget_summary(movements)
         cards = []
         required = Decimal('0')
         for goal in self.goals:
@@ -830,7 +830,8 @@ class Application:
         percent = Decimal(str((self.settings or DEFAULT_PERCENTS)['savings']))
         automatic = (ordinary * percent / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         extras = totals['Ahorro']
-        saved = automatic + extras
+        direct_savings = directed['Ahorro']
+        saved = automatic + extras + direct_savings
         state, message = savings_status(required, saved)
         ratio = min(saved / required * 100, Decimal('100'))
         year, _, month_number = month.partition('-')
@@ -840,7 +841,8 @@ class Application:
             f"<progress value='{ratio:.2f}' max='100' aria-label='Avance de la meta mensual'></progress>"
             f"<div class='goals-message {state}'>{message}</div>"
             f"<div class='goals-planned'>Automático ({percent.normalize():f} % de ingresos generales): ${automatic:,.2f}"
-            f" · Aportes extra registrados: ${extras:,.2f}</div>"
+            f" · Aportes extra registrados: ${extras:,.2f}"
+            f" · Ingresos directos a Ahorro: ${direct_savings:,.2f}</div>"
         )
 
     async def add_goal(self, event):
