@@ -117,3 +117,7 @@ header{display:block;margin-bottom:32px}
 .budget-examples{font-size:12px;line-height:1.4;color:#597065;margin:6px 0 12px}
 .budget-head strong{min-width:0;overflow-wrap:anywhere}
 .budget-head span{flex-shrink:0}
+
+.goal-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.goal-actions .goal-delete{color:#9b4337}
+#form-title,#goal-editor-title{scroll-margin-top:20px}

@@ -13,6 +13,12 @@ from pyodide.http import pyfetch
 
 def element(name): return document.getElementById(name)
 def show(name, visible=True): element(name).classList.toggle('hidden', not visible)
+def reveal_form(title):
+    heading = element(title)
+    heading.focus(to_js({'preventScroll': True}, dict_converter=Object.fromEntries))
+    behavior = 'auto' if window.matchMedia('(prefers-reduced-motion: reduce)').matches else 'smooth'
+    heading.scrollIntoView(to_js({'behavior': behavior, 'block': 'start'}, dict_converter=Object.fromEntries))
+
 def notice(message='', error=False):
     element('notice').textContent = message
     element('notice').classList.toggle('error', error)
@@ -293,7 +299,9 @@ class PlanningRepository:
     async def request(self, table, dashboard_id, method='GET', body=None, row_id=None):
         headers = {'apikey': self.config['supabase_publishable_key'], 'Authorization': 'Bearer ' + await self.auth.access_token(), 'Content-Type': 'application/json', 'Prefer': 'return=representation'}
         scope = 'eq.' + dashboard_id if dashboard_id else 'is.null'
-        path = table if method == 'POST' else table + ('?id=eq.' + row_id if row_id else '?dashboard_id=' + scope)
+        path = table if method == 'POST' else table + '?dashboard_id=' + scope
+        if row_id and method != 'POST':
+            path += '&id=eq.' + row_id
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/rest/v1/' + path, method, headers, body)
 
 class MovementNotifications:
@@ -482,6 +490,9 @@ class Application:
         self.notifications = MovementNotifications(self.dashboards)
         self.planning = PlanningRepository(http, config, self.auth)
         self.goals = []
+        self.goals_scope = None
+        self.goal_edit_id = None
+        self.goal_busy = False
         self.settings = None
         self.dashboard_list = []
         self.default_dashboard = ''
@@ -525,7 +536,7 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.add_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -644,6 +655,9 @@ class Application:
         if getattr(window, 'goalPush', None):
             window.goalPush.stop(revoke_push)
         self.movements = []
+        self.goals = []
+        self.goals_scope = None
+        self.reset_goal_form()
         self.authenticated(False)
         notice('Sesión cerrada.')
 
@@ -664,6 +678,8 @@ class Application:
         if selected is None: selected = self.default_dashboard
         if selected and not any(d['id'] == selected for d in self.dashboard_list): selected = ''
         element('dashboard').value = selected
+        if selected != self.goals_scope:
+            self.reset_goal_form()
         self.apply_dashboard_role()
     def apply_dashboard_role(self):
         did = element('dashboard').value
@@ -672,10 +688,11 @@ class Application:
         show('share-area', bool(entry and entry['role'] == 'owner'))
         show('delete-dashboard', bool(entry and entry['role'] == 'owner'))
         editable = not entry or entry['role'] != 'viewer'
-        for target in ('movement-form','goal-form','percent-form','direct-income-details'):
+        for target in ('movement-form','goal-editor','percent-form','direct-income-details'):
             show(target, editable)
         return entry
     async def change_dashboard(self, event):
+        self.reset_goal_form()
         await self.cancel(None)
         self.apply_dashboard_role()
         await self.load()
@@ -738,7 +755,10 @@ class Application:
         await self.load_members()
         did = element('dashboard').value
         self.movements = await self.repo.request(dashboard_id=did)
-        self.goals = await self.planning.request('financial_goals', did)
+        goals = await self.planning.request('financial_goals', did)
+        if element('dashboard').value != did:
+            return
+        self.goals, self.goals_scope = goals, did
         settings = await self.planning.request('budget_settings', did)
         self.settings = settings[0] if settings else None
         values = self.settings or DEFAULT_PERCENTS
@@ -817,12 +837,19 @@ class Application:
         ordinary, totals, _, directed = budget_summary(movements)
         cards = []
         required = Decimal('0')
+        can_edit = self.can_edit_goals()
         for goal in self.goals:
             amount = Decimal(str(goal['target_amount']))
             months = int(goal['duration_months'])
             monthly = (amount / months).quantize(Decimal('0.01'), rounding=ROUND_UP)
             required += monthly
-            cards.append(f"<article class='goal-card'><div class='goal-card-top'><span class='goal-icon' aria-hidden='true'>◎</span><span class='goal-card-label'>OBJETIVO</span></div><strong>{escape(goal['description'])}</strong><span>Meta: ${amount:,.2f} · {months} meses</span><b>${monthly:,.2f} / mes</b></article>")
+            description = escape(goal['description'], quote=True)
+            gid = escape(str(goal['id']), quote=True)
+            actions = (
+                f"<div class='goal-actions'><button type='button' class='outline' data-goal-action='edit' data-goal-id='{gid}' aria-label='Editar objetivo: {description}'>Editar</button>"
+                f"<button type='button' class='outline goal-delete' data-goal-action='delete' data-goal-id='{gid}' aria-label='Eliminar objetivo: {description}'>Eliminar</button></div>"
+            ) if can_edit else ''
+            cards.append(f"<article class='goal-card'><div class='goal-card-top'><span class='goal-icon' aria-hidden='true'>◎</span><span class='goal-card-label'>OBJETIVO</span></div><strong>{description}</strong><span>Meta: ${amount:,.2f} · {months} meses</span><b>${monthly:,.2f} / mes</b>{actions}</article>")
         element('goal-list').innerHTML = ''.join(cards)
         if not self.goals:
             element('goals-summary').textContent = 'Sin objetivos registrados. Agrega tu primera meta.'
@@ -845,16 +872,81 @@ class Application:
             f" · Ingresos directos a Ahorro: ${direct_savings:,.2f}</div>"
         )
 
-    async def add_goal(self, event):
-        description = element('goal-description').value.strip()
-        if not description: raise ValueError('Escribe la descripción del objetivo.')
+    def can_edit_goals(self):
         did = element('dashboard').value
-        payload = {'description':description,'target_amount':element('goal-amount').value,'duration_months':int(element('goal-months').value),'dashboard_id':did or None}
-        await self.planning.request('financial_goals', did, 'POST', payload)
+        if did != self.goals_scope:
+            return False
+        return not did or any(d['id'] == did and d['role'] in ('owner', 'editor') for d in self.dashboard_list)
+
+    def reset_goal_form(self):
+        self.goal_edit_id = None
         element('goal-form').reset()
+        element('goal-editor-title').textContent = '+ Agregar objetivo'
+        element('goal-save').textContent = 'Guardar objetivo'
         element('goal-editor').open = False
-        await self.load()
-        notice('Objetivo agregado.')
+        show('goal-cancel', False)
+
+    async def cancel_goal(self, event):
+        self.reset_goal_form()
+        element('goal-editor-title').focus()
+
+    async def goal_action(self, event):
+        button = event.target.closest('button[data-goal-action]')
+        if not button or self.goal_busy or not self.can_edit_goals():
+            return
+        gid = str(button.getAttribute('data-goal-id'))
+        action = button.getAttribute('data-goal-action')
+        goal = next((item for item in self.goals if str(item['id']) == gid), None)
+        if not goal:
+            return
+        if action == 'edit':
+            self.goal_edit_id = gid
+            for field, key in (('goal-description', 'description'), ('goal-amount', 'target_amount'), ('goal-months', 'duration_months')):
+                element(field).value = str(goal[key])
+            element('goal-editor-title').textContent = 'Editar objetivo'
+            element('goal-save').textContent = 'Guardar cambios'
+            show('goal-cancel', True)
+            element('goal-editor').open = True
+            reveal_form('goal-editor-title')
+        elif action == 'delete':
+            if not window.confirm(f"¿Eliminar el objetivo «{goal['description']}»? Esta acción no elimina tus ahorros registrados."):
+                return
+            did = str(element('dashboard').value)
+            self.goal_busy = True
+            try:
+                rows = await self.planning.request('financial_goals', did, 'DELETE', row_id=gid)
+                if not rows:
+                    raise ValueError('El objetivo ya no está disponible o no tienes permiso para eliminarlo.')
+                if element('dashboard').value == did and self.authenticated_session:
+                    if self.goal_edit_id == gid:
+                        self.reset_goal_form()
+                    await self.load()
+                    notice('Objetivo eliminado.')
+            finally:
+                self.goal_busy = False
+
+    async def save_goal(self, event):
+        if self.goal_busy or not self.can_edit_goals():
+            return
+        description = element('goal-description').value.strip()
+        if not description:
+            raise ValueError('Escribe la descripción del objetivo.')
+        did, gid = str(element('dashboard').value), self.goal_edit_id
+        payload = {'description': description, 'target_amount': element('goal-amount').value,
+                   'duration_months': int(element('goal-months').value)}
+        if not gid:
+            payload['dashboard_id'] = did or None
+        self.goal_busy = True
+        try:
+            rows = await self.planning.request('financial_goals', did, 'PATCH' if gid else 'POST', payload, gid)
+            if not rows:
+                raise ValueError('No se pudo guardar el objetivo. Revisa tus permisos.')
+            if element('dashboard').value == did and self.authenticated_session:
+                self.reset_goal_form()
+                await self.load()
+                notice('Objetivo actualizado.' if gid else 'Objetivo agregado.')
+        finally:
+            self.goal_busy = False
 
     async def save_percents(self, event):
         try: values = {key: Decimal(element('pct-' + key).value) for key in PERCENT_KEYS}
@@ -954,6 +1046,7 @@ class Application:
             for field,key in [('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]:
                 element(field).value = str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
+            reveal_form('form-title')
 
 async def main():
     try:
