@@ -4,6 +4,7 @@ import json
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP, ROUND_UP
 from html import escape
+from hashlib import sha256
 from time import time
 from uuid import uuid4
 from js import AbortController, Object, document, localStorage, window
@@ -219,12 +220,71 @@ class AuthService:
             except RequestError:
                 pass
 
+class MovementIntentKeys:
+    """Retain only request IDs and fingerprints, never the form contents."""
+
+    STORAGE = 'goal.gestor-recursos.movement-intents.v1'
+    MAX_AGE = 7 * 86400
+    MAX_ITEMS = 32
+
+    def __init__(self):
+        self.memory = {}
+        self.storage_failed = False
+
+    def read(self):
+        if not self.storage_failed:
+            try:
+                stored = json.loads(str(localStorage.getItem(self.STORAGE) or '{}'))
+                if isinstance(stored, dict):
+                    self.memory = stored
+            except Exception:
+                self.storage_failed = True
+        cutoff = time() - self.MAX_AGE
+        return {k: v for k, v in self.memory.items()
+                if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) and v[1] > cutoff}
+
+    def write(self, entries):
+        self.memory = dict(sorted(entries.items(), key=lambda item: item[1][1])[-self.MAX_ITEMS:])
+        try:
+            localStorage.setItem(self.STORAGE, json.dumps(self.memory))
+            self.storage_failed = False
+        except Exception:
+            self.storage_failed = True
+
+    def obtain(self, scope, payload):
+        normalized = dict(payload)
+        normalized['amount'] = format(Decimal(str(payload['amount'])).normalize(), 'f')
+        normalized.setdefault('budget_bucket', None)
+        data = json.dumps([scope, normalized], sort_keys=True, ensure_ascii=False)
+        fingerprint = sha256(data.encode()).hexdigest()
+        entries = self.read()
+        if fingerprint not in entries:
+            entries[fingerprint] = [str(uuid4()), time()]
+            self.write(entries)
+        return fingerprint, entries[fingerprint][0]
+
+    def complete(self, fingerprint, key):
+        entries = self.read()
+        if fingerprint in entries and entries[fingerprint][0] == key:
+            del entries[fingerprint]
+        self.write(entries)
+
+
 class MovementRepository:
     def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
-    async def request(self, path='', method='GET', body=None, dashboard_id=None):
+    async def request(self, path='', method='GET', body=None, dashboard_id=None, *, intent=None):
         token = await self.auth.access_token()
         suffix = ('?dashboard_id=' + dashboard_id) if dashboard_id else ''
-        return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix, method, {'Authorization': 'Bearer ' + str(token), 'Content-Type':'application/json'}, body)
+        headers = {'Authorization': 'Bearer ' + str(token), 'Content-Type': 'application/json'}
+        if intent:
+            # Send retryable creates to the transactional RPC. Do not fall back to
+            # an older API revision that might insert without honoring the key.
+            headers['apikey'] = self.config['supabase_publishable_key']
+            args = {'p_key': intent, 'p_budget_bucket': None, **{f'p_{k}': v for k, v in body.items()}}
+            url = self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/create_movement_once'
+            return await self.http.request(url, 'POST', headers, args)
+        return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix,
+                                       method, headers, body)
 
 class DashboardRepository:
     def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
@@ -498,6 +558,8 @@ class Application:
         self.default_dashboard = ''
         self.movements = []
         self.edit_id = None
+        self.movement_busy = False
+        self.movement_intents = MovementIntentKeys()
         self.proxies = []
         self.auth_busy = False
         self.authenticated_session = False
@@ -964,6 +1026,8 @@ class Application:
         notice('Porcentajes guardados para este espacio.')
 
     async def select_direct_bucket(self, event):
+        if self.movement_busy:
+            return
         bucket = event.target.getAttribute('data-bucket')
         if bucket:
             element('direct-bucket').value = bucket
@@ -971,17 +1035,106 @@ class Application:
             element('direct-income-form').scrollIntoView()
             element('direct-amount').focus()
 
+    def entry_message(self, status_id, message, tone='pending'):
+        node = element(status_id)
+        node.textContent = message
+        node.setAttribute('data-tone', tone)
+
+    async def submit_entry(self, payload, *, direct=False, edit_id=None):
+        if self.movement_busy:
+            return
+        form_id = 'direct-income-form' if direct else 'movement-form'
+        status_id = form_id + '-status'
+        overlay_id = form_id + '-overlay'
+        button_id = 'direct-save' if direct else 'save'
+        button = element(button_id)
+        original_label = button.textContent
+        scope = self.auth.scope
+        fingerprint, intent = (None, None) if edit_id else self.movement_intents.obtain(scope, payload)
+        self.movement_busy = True
+        locks = []
+        for name in ('movement-form', 'direct-income-form'):
+            for control in element(name).querySelectorAll('input,select,button'):
+                if not control.disabled:
+                    locks.append(control)
+        for name in ('dashboard', 'create-dashboard', 'delete-dashboard'):
+            control = element(name)
+            if not control.disabled:
+                locks.append(control)
+        for control in locks:
+            control.disabled = True
+        button.setAttribute('aria-busy', 'true')
+        button.textContent = 'Guardando…'
+        show(overlay_id)
+        self.entry_message(status_id, 'Guardando en este espacio…')
+
+        async def show_slow():
+            await asyncio.sleep(4)
+            self.entry_message(status_id, 'Sigue guardando. No necesitas volver a tocar el botón.')
+
+        slow = asyncio.create_task(show_slow())
+        confirmed = False
+        message = 'Ingreso directo guardado.' if direct else 'Movimiento actualizado.' if edit_id else 'Movimiento guardado.'
+        try:
+            await self.repo.request('/' + str(edit_id) if edit_id else '',
+                                    'PATCH' if edit_id else 'POST', payload, intent=intent)
+            confirmed = True
+            show(overlay_id, False)
+            if intent:
+                self.movement_intents.complete(fingerprint, intent)
+            slow.cancel()
+            if self.auth.scope != scope or not self.authenticated_session:
+                return
+            if direct:
+                element(form_id).reset()
+                element('direct-date').value = date.today().isoformat()
+            else:
+                await self.cancel(None)
+            button.textContent = 'Actualizando…'
+            self.entry_message(status_id, message, 'success')
+            await self.load()
+            if not edit_id and payload['dashboard_id']:
+                asyncio.create_task(self.notifications.refresh())
+        except RequestError as exc:
+            if self.auth.scope != scope or not self.authenticated_session:
+                return
+            if confirmed:
+                self.entry_message(status_id, message + ' No se pudo actualizar la lista. Vuelve a abrir el espacio.', 'success')
+            elif exc.status == 410:
+                self.entry_message(status_id, 'Este envío ya se procesó, pero el movimiento ya no está disponible. No se creó otra copia.', 'error')
+            elif exc.status == 409:
+                self.entry_message(status_id, 'Hay un conflicto con un envío anterior. Revisa la lista antes de volver a guardar.', 'error')
+            elif exc.status == 422:
+                self.entry_message(status_id, 'Revisa el monto, la fecha y los campos obligatorios. Tus datos siguen en el formulario.', 'error')
+            elif exc.status in (401, 403):
+                self.entry_message(status_id, 'No puedes guardar en este espacio con la sesión actual. Tus datos siguen en el formulario.', 'error')
+            elif not window.navigator.onLine:
+                self.entry_message(status_id, 'Sin conexión. Tus datos siguen aquí; vuelve a intentar cuando tengas internet.', 'error')
+            else:
+                self.entry_message(status_id, 'No pudimos confirmar el guardado. Reintenta sin cambiar los datos.', 'error')
+        except Exception:
+            if self.auth.scope != scope or not self.authenticated_session:
+                return
+            fallback = message + ' No se pudo actualizar la lista.' if confirmed else 'No pudimos confirmar el guardado. Reintenta sin cambiar los datos.'
+            self.entry_message(status_id, fallback, 'success' if confirmed else 'error')
+        finally:
+            slow.cancel()
+            show(overlay_id, False)
+            for control in locks:
+                control.disabled = False
+            button.removeAttribute('aria-busy')
+            button.textContent = '+ Guardar movimiento' if confirmed and not direct and self.edit_id is None else original_label
+            self.movement_busy = False
+
     async def add_direct_income(self, event):
+        if self.movement_busy:
+            return
         description = element('direct-description').value.strip()
-        if not description: raise ValueError('Escribe una descripción para el ingreso.')
+        if not description:
+            self.entry_message('direct-income-form-status', 'Escribe una descripción para el ingreso.', 'error')
+            return
         payload={'kind':'ingreso','category':'Otros ingresos','description':description,'amount':element('direct-amount').value,'occurred_on':element('direct-date').value,'dashboard_id':element('dashboard').value or None,'budget_bucket':element('direct-bucket').value}
-        await self.repo.request('', 'POST', payload)
-        element('direct-income-form').reset()
-        element('direct-date').value = date.today().isoformat()
-        await self.load()
-        notice('Ingreso directo agregado a la categoría seleccionada.')
-        if payload['dashboard_id']:
-            asyncio.create_task(self.notifications.refresh())
+        await self.submit_entry(payload, direct=True)
 
     def sync_movement_kind(self):
         category = element('category')
@@ -1004,6 +1157,8 @@ class Application:
         self.sync_movement_kind()
 
     async def save(self, event):
+        if self.movement_busy:
+            return
         kind = str(element('kind').value)
         description = element('description').value.strip()
         category = str(element('category').value).strip()
@@ -1014,14 +1169,12 @@ class Application:
         if self.edit_id:
             original = next((m for m in self.movements if int(m['id']) == self.edit_id), None)
             if original and original.get('budget_bucket') and payload['kind'] == 'ingreso': payload['budget_bucket'] = original['budget_bucket']
-        is_new = self.edit_id is None
-        await self.repo.request('/'+str(self.edit_id) if self.edit_id else '', 'PATCH' if self.edit_id else 'POST', payload)
-        await self.cancel(None); await self.load(); notice('Movimiento guardado correctamente.')
-        if is_new and payload['dashboard_id']:
-            asyncio.create_task(self.notifications.refresh())
+        await self.submit_entry(payload, edit_id=self.edit_id)
     async def cancel(self,event):
         self.edit_id=None; element('movement-form').reset(); self.sync_movement_kind(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
     async def row_action(self,event):
+        if self.movement_busy:
+            return
         target=event.target
         action=target.getAttribute('data-action')
         if not action: return
@@ -1046,6 +1199,7 @@ class Application:
             for field,key in [('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]:
                 element(field).value = str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
+            self.entry_message('movement-form-status', '')
             reveal_form('form-title')
 
 async def main():
