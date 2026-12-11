@@ -3,7 +3,7 @@ import os
 from datetime import date
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import RFC_4122, UUID
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
@@ -14,7 +14,7 @@ SUPABASE_URL = os.environ.get('SUPABASE_URL', '').rstrip('/')
 SUPABASE_KEY = os.environ.get('SUPABASE_PUBLISHABLE_KEY', '')
 ALLOWED_ORIGINS = [x.strip() for x in os.environ.get('ALLOWED_ORIGINS', 'http://localhost:8000').split(',') if x.strip()]
 app = FastAPI(title='Gestor de recursos API')
-app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=['GET','POST','PATCH','DELETE'], allow_headers=['Authorization','Content-Type'])
+app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=['GET','POST','PATCH','DELETE'], allow_headers=['Authorization','Content-Type','Idempotency-Key'])
 
 class Movement(BaseModel):
     kind: Literal['ingreso', 'gasto']
@@ -57,8 +57,25 @@ async def list_movements(dashboard_id: UUID | None = None, repo: SupabaseReposit
     return await repo.request('GET', 'movements', params={'select': '*', 'dashboard_id': scope, 'order': 'occurred_on.desc,created_at.desc'})
 
 @app.post('/movements', status_code=201)
-async def create_movement(movement: Movement, repo: SupabaseRepository = Depends(repository)):
-    return await repo.request('POST', 'movements', json=movement.model_dump(mode='json'))
+async def create_movement(
+    movement: Movement,
+    repo: SupabaseRepository = Depends(repository),
+    idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key'),
+):
+    payload = movement.model_dump(mode='json')
+    if idempotency_key is None:
+        return await repo.request('POST', 'movements', json=payload)
+    if idempotency_key.version != 4 or idempotency_key.variant != RFC_4122:
+        raise HTTPException(422, 'Identificador de intento inválido.')
+    args = {'p_key': str(idempotency_key), **{f'p_{name}': value for name, value in payload.items()}}
+    try:
+        return await repo.request('POST', 'rpc/create_movement_once', json=args)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise HTTPException(409, 'Este intento ya se usó para un movimiento distinto.') from exc
+        if exc.status_code == 410:
+            raise HTTPException(410, 'El movimiento se guardó antes, pero ya no está disponible.') from exc
+        raise
 
 @app.patch('/movements/{movement_id}')
 async def update_movement(movement_id: int, movement: Movement, repo: SupabaseRepository = Depends(repository)):
