@@ -317,6 +317,25 @@ def normalize_category(value):
     import unicodedata
     return ''.join(c for c in unicodedata.normalize('NFKD', value.strip().casefold()) if not unicodedata.combining(c))
 
+INCOME_CATEGORIES = ('salario', 'arriendo')
+BUDGET_CATEGORIES = {alias: name for name, _, _, aliases in BUDGET_GROUPS for alias in aliases}
+
+
+def category_filter_token(movement):
+    if movement.get('budget_bucket'):
+        return 'directo:' + normalize_category(movement['budget_bucket'])
+    return 'categoria:' + normalize_category(movement.get('category') or '')
+
+
+def category_needs_review(movement):
+    if movement.get('budget_bucket'):
+        return False
+    category = normalize_category(movement.get('category') or '')
+    if movement['kind'] == 'ingreso':
+        return category not in INCOME_CATEGORIES
+    return category not in BUDGET_CATEGORIES
+
+
 def movement_kind(movement):
     # Savings are stored using the API's existing gasto + Ahorro representation.
     if movement['kind'] == 'gasto' and normalize_category(movement.get('category') or '') in SAVINGS_CATEGORIES:
@@ -598,7 +617,7 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('category-filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -821,13 +840,32 @@ class Application:
         if element('dashboard').value != did:
             return
         self.goals, self.goals_scope = goals, did
+        self.populate_category_filter()
         settings = await self.planning.request('budget_settings', did)
         self.settings = settings[0] if settings else None
         values = self.settings or DEFAULT_PERCENTS
         for key in PERCENT_KEYS: element('pct-' + key).value = str(values[key])
         await self.render(None)
+    def populate_category_filter(self):
+        select = element('category-filter')
+        previous = str(select.value)
+        options = {}
+        for movement in self.movements:
+            label = str(movement.get('category') or '').strip()
+            if movement.get('budget_bucket'):
+                label = 'Ingreso directo: ' + movement['budget_bucket']
+            if label:
+                options.setdefault(category_filter_token(movement), label)
+        html = ['<option value="todos">Todas las categorías</option>',
+                '<option value="sin-clasificar">Sin clasificar / Otros</option>']
+        html += [f'<option value="{escape(key, quote=True)}">{escape(label)}</option>'
+                 for key, label in sorted(options.items(), key=lambda item: normalize_category(item[1]))]
+        select.innerHTML = ''.join(html)
+        select.value = previous if previous in options or previous == 'sin-clasificar' else 'todos'
+
     async def render(self, event):
         month, kind = element('month').value, element('filter').value
+        category = str(element('category-filter').value or 'todos')
         selected = [m for m in self.movements if not month or m['occurred_on'][:7] == month]
         income = sum((Decimal(str(m['amount'])) for m in selected if m['kind']=='ingreso'), Decimal('0'))
         expenses = sum((Decimal(str(m['amount'])) for m in selected if movement_kind(m)=='gasto'), Decimal('0'))
@@ -841,7 +879,11 @@ class Application:
         self.render_budget(selected)
         goals_month = month or date.today().isoformat()[:7]
         self.render_goals([m for m in selected if m['occurred_on'][:7] == goals_month], goals_month)
-        shown = [m for m in selected if kind=='todos' or movement_kind(m)==kind]
+        shown = [m for m in selected if (kind == 'todos' or movement_kind(m) == kind)
+                 and (category == 'todos' or (category == 'sin-clasificar' and category_needs_review(m))
+                      or category_filter_token(m) == category)]
+        element('empty').textContent = ('No hay movimientos con estos filtros.' if selected else
+                                        'No hay movimientos en este período.')
         rows=[]
         entry = self.apply_dashboard_role()
         can_edit = not entry or entry['role'] != 'viewer'
@@ -1142,6 +1184,10 @@ class Application:
         selected_is_saving = normalize_category(str(category.value)) in SAVINGS_CATEGORIES
         for group in category.querySelectorAll('optgroup'):
             excluded = (group.id == 'saving-options') != saving
+            if group.id == 'income-options' and element('kind').value != 'ingreso':
+                excluded = True
+                if not saving and normalize_category(str(category.value)) in (*INCOME_CATEGORIES, 'otros ingresos'):
+                    category.value = ''
             group.hidden = excluded
             group.disabled = excluded
         for option in category.querySelectorAll('[data-legacy]'):
