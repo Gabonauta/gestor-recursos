@@ -317,7 +317,7 @@ def normalize_category(value):
     import unicodedata
     return ''.join(c for c in unicodedata.normalize('NFKD', value.strip().casefold()) if not unicodedata.combining(c))
 
-INCOME_CATEGORIES = ('salario', 'arriendo')
+INCOME_CATEGORIES = ('salario', 'arriendo', 'encargo', 'encargos', 'venta de articulos')
 BUDGET_CATEGORIES = {alias: name for name, _, _, aliases in BUDGET_GROUPS for alias in aliases}
 
 
