@@ -139,3 +139,12 @@ header{display:block;margin-bottom:32px}
 .movement-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .movement-filters select{margin-top:0;max-width:100%;width:auto}
 @media(max-width:600px){.movement-filters{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.movement-filters select{width:100%;min-width:0}}
+
+.goal-check{display:flex;align-items:center;gap:.55rem;min-height:40px;cursor:pointer}
+.goal-check input[type=checkbox]{width:1.15rem;height:1.15rem;margin:0;padding:0;accent-color:#294d40}
+#card-expense-field small{display:block;margin-top:.25rem}
+.credit-cards-panel summary{font-size:1.15rem;font-weight:700;cursor:pointer}
+.credit-cards-panel>p{margin-top:.75rem}
+.credit-cards-list{display:grid;gap:.55rem;padding:0;list-style:none;margin:1rem 0}
+.credit-cards-list li{display:flex;align-items:center;justify-content:space-between;gap:.75rem;border-bottom:1px solid #dce7e1;padding:.5rem 0;overflow-wrap:anywhere}
+.credit-cards-list li small{display:block}

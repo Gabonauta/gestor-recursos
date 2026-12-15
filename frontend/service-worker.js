@@ -14,10 +14,10 @@ self.addEventListener('fetch', event => {
 });
 
 self.addEventListener('push', event => {
-  let id;
-  try { id = event.data?.json()?.id; } catch {}
+  let id, kind;
+  try { ({ id, kind } = event.data?.json() ?? {}); } catch {}
   if (typeof id !== 'string' || !/^\d{1,19}$/.test(id)) return;
-  event.waitUntil(self.registration.showNotification('Nuevo movimiento en Goal', {
+  event.waitUntil(self.registration.showNotification(kind === 'card_cutoff' ? 'Próximo corte de tarjeta en Goal' : 'Nuevo movimiento en Goal', {
     body: 'Abre Goal para ver el detalle.',
     icon: new URL('icons/icon-192.png', self.registration.scope).href,
     tag: 'goal-movement-' + id,

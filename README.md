@@ -109,3 +109,18 @@ habitual de la organización. Revisa los límites de Supabase antes de activar
 el servicio. Para suspender el envío, ejecuta
 `select cron.unschedule('goal-web-push');`; el historial de la campana permanece
 disponible.
+
+### Tarjetas y avisos de corte
+
+- En **Tarjetas**, registra el nombre, el cupo en USD y el día mensual de corte.
+  El cupo se compara con el total de gastos marcados en el período seleccionado,
+  no con el saldo bancario. Los gastos siguen contando normalmente en el presupuesto.
+- En un **Gasto**, marca **Gasto con tarjeta** y elige una tarjeta del mismo espacio.
+  Un día de corte que no existe en un mes se ajusta al último día de ese mes.
+- El aviso se crea tres días antes del corte, desde las 09:00 (Ecuador continental).
+  Aparece en la campana de la cuenta que registró la tarjeta y se envía a sus
+  dispositivos con Web Push habilitado. No se comparte ese aviso con otras cuentas.
+- Para publicar esta función, aplica la migración `20261215131625_goal_credit_cards.sql`
+  en Supabase antes de publicar el frontend. Actualiza también `goal-push` para
+  distinguir el aviso de corte en Android. Se reutilizan la cola y la suscripción
+  existentes; no se necesitan claves nuevas.

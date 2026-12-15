@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 type Job = {
   job_id: string;
   notice_id: string;
+  notice_kind?: string;
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -44,7 +45,7 @@ async function sendPushJob(job: Job, vapid: { subject: string; publicKey: string
       // Authorize only known push hosts above; never follow HTTP redirects.
       const req = webpush.generateRequestDetails(
         { endpoint: job.endpoint, keys: { p256dh: job.p256dh, auth: job.auth } },
-        JSON.stringify({ id: job.notice_id }),
+        JSON.stringify({ id: job.notice_id, kind: job.notice_kind === "card_cutoff" ? "card_cutoff" : "movement" }),
         { vapidDetails: vapid, TTL: 900, urgency: "normal", topic: "goal-" + job.notice_id },
       );
       try {

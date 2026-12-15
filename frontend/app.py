@@ -281,7 +281,8 @@ class MovementRepository:
             # an older API revision that might insert without honoring the key.
             headers['apikey'] = self.config['supabase_publishable_key']
             args = {'p_key': intent, 'p_budget_bucket': None, **{f'p_{k}': v for k, v in body.items()}}
-            url = self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/create_movement_once'
+            function = 'create_card_movement_once' if body.get('card_id') else 'create_movement_once'
+            url = self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function
             return await self.http.request(url, 'POST', headers, args)
         return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix,
                                        method, headers, body)
@@ -421,7 +422,7 @@ class MovementNotifications:
         rows = []
         for row in sorted(self.items.values(), key=lambda item: int(item['id']), reverse=True):
             nid = str(int(row['id']))
-            label = 'Nuevo ingreso' if row['kind'] == 'ingreso' else 'Nuevo movimiento'
+            label = {'ingreso': 'Nuevo ingreso', 'card_cutoff': 'Próximo corte de tarjeta'}.get(row['kind'], 'Nuevo movimiento')
             when = window.Date.new(row['created_at']).toLocaleString('es-EC')
             description = escape(row.get('description') or 'Movimiento no disponible')
             space = escape(row['space'])
@@ -525,10 +526,16 @@ class MovementNotifications:
                 self.render()
                 element('notification-widget').open = False
                 dialog = element('notification-dialog')
+                card = data.get('card')
+                element('notification-detail-title').textContent = 'Próximo corte de tarjeta' if card else 'Detalle del movimiento'
+                show('notification-cutoff', bool(card))
+                if card:
+                    when = date.fromisoformat(card['cutoff_date']).strftime('%d/%m/%Y')
+                    element('notification-cutoff').textContent = f"{card['name']} · Fecha de corte: {when}"
                 element('notification-detail-space').textContent = data['space']
                 movement = data['movement']
                 show('notification-fields', bool(movement))
-                show('notification-missing', not movement)
+                show('notification-missing', not movement and not card)
                 if movement:
                     fields = {
                         'description': movement['description'],
@@ -544,7 +551,7 @@ class MovementNotifications:
                 return True
             except Exception:
                 if version == self.version:
-                    result = 'No pudimos abrir el movimiento. Intenta nuevamente.'
+                    result = 'No pudimos abrir la notificación. Intenta nuevamente.'
                     self.status(result) if button else notice(result, True)
                 return False
             finally:
@@ -568,6 +575,11 @@ class Application:
         self.dashboards = DashboardRepository(http, config, self.auth)
         self.notifications = MovementNotifications(self.dashboards)
         self.planning = PlanningRepository(http, config, self.auth)
+        self.cards = []
+        self.cards_scope = None
+        self.card_edit_id = None
+        self.card_busy = False
+        self.card_draft = None
         self.goals = []
         self.goals_scope = None
         self.goal_edit_id = None
@@ -610,6 +622,10 @@ class Application:
         document.addEventListener('click', dismiss_proxy)
         document.addEventListener('keydown', dismiss_proxy)
         for name, event, callback in (
+            ('card-expense', 'change', self.change_card_expense),
+            ('credit-card-form', 'submit', self.save_card),
+            ('credit-card-cancel', 'click', self.cancel_card),
+            ('credit-cards-list', 'click', self.edit_card),
             ('notification-widget', 'toggle', self.notifications.toggle),
             ('notification-more', 'click', self.notifications.older),
             ('notification-list', 'click', self.notifications.open),
@@ -736,9 +752,15 @@ class Application:
         if getattr(window, 'goalPush', None):
             window.goalPush.stop(revoke_push)
         self.movements = []
+        self.cards = []
+        self.cards_scope = None
+        self.card_edit_id = None
+        self.card_busy = False
+        self.card_draft = None
         self.goals = []
         self.goals_scope = None
         self.reset_goal_form()
+        self.reset_card_form()
         self.authenticated(False)
         notice('Sesión cerrada.')
 
@@ -774,6 +796,7 @@ class Application:
         return entry
     async def change_dashboard(self, event):
         self.reset_goal_form()
+        self.reset_card_form()
         await self.cancel(None)
         self.apply_dashboard_role()
         await self.load()
@@ -835,17 +858,182 @@ class Application:
     async def load(self):
         await self.load_members()
         did = element('dashboard').value
-        self.movements = await self.repo.request(dashboard_id=did)
-        goals = await self.planning.request('financial_goals', did)
-        if element('dashboard').value != did:
+        scope = self.auth.scope
+        if did != self.cards_scope:
+            self.reset_card_form()
+            self.cards = []
+            self.cards_scope = None
+            self.sync_card_expense()
+        movements, goals, settings, cards = await asyncio.gather(
+            self.repo.request(dashboard_id=did),
+            self.planning.request('financial_goals', did),
+            self.planning.request('budget_settings', did),
+            self.fetch_cards(did),
+        )
+        if element('dashboard').value != did or self.auth.scope != scope:
             return
+        self.movements = movements
+        self.cards, self.cards_scope = cards or [], did if cards is not None else None
+        self.populate_movement_cards()
         self.goals, self.goals_scope = goals, did
         self.populate_category_filter()
-        settings = await self.planning.request('budget_settings', did)
         self.settings = settings[0] if settings else None
         values = self.settings or DEFAULT_PERCENTS
         for key in PERCENT_KEYS: element('pct-' + key).value = str(values[key])
         await self.render(None)
+    async def fetch_cards(self, did):
+        try:
+            return await self.planning.request('credit_cards', did)
+        except RequestError:
+            return None
+
+    def sync_card_expense(self):
+        gasto = element('kind').value == 'gasto'
+        checked = element('card-expense').checked
+        ready = self.cards_scope == element('dashboard').value
+        show('card-expense-field', gasto)
+        element('card-expense').disabled = not gasto or not ready or self.movement_busy
+        show('movement-card-label', gasto and checked)
+        show('movement-card-hint', gasto and checked and not self.cards)
+        element('movement-card').disabled = not (gasto and checked and ready and self.cards) or self.movement_busy
+        element('movement-card').required = bool(gasto and checked and self.cards)
+
+    def populate_movement_cards(self):
+        field = element('movement-card')
+        previous = str(field.value)
+        options = ['<option value="">Selecciona una tarjeta</option>']
+        options += [f'<option value="{escape(c["id"], quote=True)}">{escape(c["name"])}</option>'
+                    for c in sorted(self.cards, key=lambda row: row['name'].casefold())]
+        field.innerHTML = ''.join(options)
+        field.value = previous if any(c['id'] == previous for c in self.cards) else ''
+        self.sync_card_expense()
+
+    async def change_card_expense(self, event):
+        if not element('card-expense').checked:
+            element('movement-card').value = ''
+        elif len(self.cards) == 1:
+            element('movement-card').value = self.cards[0]['id']
+        elif not self.cards:
+            element('credit-cards-panel').open = True
+            element('credit-card-name').focus()
+        self.sync_card_expense()
+
+    def can_edit_cards(self):
+        did = element('dashboard').value
+        return self.cards_scope == did and (not did or any(
+            d['id'] == did and d['role'] in ('owner', 'editor') for d in self.dashboard_list))
+
+    def render_cards(self, movements):
+        ready = self.cards_scope == element('dashboard').value
+        amounts = {c['id']: Decimal('0') for c in self.cards} if ready else {}
+        for row in movements:
+            cid = row.get('card_id')
+            if cid in amounts and movement_kind(row) == 'gasto':
+                amounts[cid] += Decimal(str(row['amount']))
+        limit = sum((Decimal(str(c['credit_limit'])) for c in self.cards), Decimal('0')) if ready else Decimal('0')
+        used = sum(amounts.values(), Decimal('0'))
+        maximum = max(limit, used)
+        for key, value in [('limit', limit), ('used', used)]:
+            element(f'card-{key}-bar').style.width = f'{(value / maximum * 100 if maximum else 0):.2f}%'
+            element(f'card-{key}-value').textContent = f'${value:,.2f}' if ready else '—'
+        label = f'Cupo registrado $ {limit:,.2f}; gastos con tarjeta $ {used:,.2f}' if ready else 'Tarjetas no disponibles'
+        element('card-comparison').setAttribute('aria-label', label)
+        can_edit = self.can_edit_cards()
+        show('credit-card-form', can_edit)
+        rows = []
+        for c in sorted(self.cards if ready else [], key=lambda row: row['name'].casefold()):
+            cid = c['id']
+            action = (f'<button type="button" class="outline" data-card-edit="{escape(cid, quote=True)}">Editar</button>'
+                      if can_edit else '')
+            rows.append(f'<li><div><strong>{escape(c["name"])}</strong>'
+                        f'<small>Corte: día {int(c["cutoff_day"])} · Gasto del período: ${amounts[cid]:,.2f}'
+                        f' de ${Decimal(str(c["credit_limit"])):,.2f}</small></div>{action}</li>')
+        empty = 'No pudimos cargar las tarjetas. Recarga el espacio para reintentar.' if not ready else 'Todavía no hay tarjetas en este espacio.'
+        element('credit-cards-list').innerHTML = ''.join(rows) if rows else f'<li>{empty}</li>'
+
+    def reset_card_form(self):
+        self.card_edit_id = None
+        self.card_draft = None
+        element('credit-card-form').reset()
+        element('credit-card-save').textContent = 'Agregar tarjeta'
+        self.entry_message('credit-card-status', '')
+        show('credit-card-cancel', False)
+
+    async def cancel_card(self, event):
+        if not self.card_busy:
+            self.reset_card_form()
+            element('credit-card-name').focus()
+
+    async def edit_card(self, event):
+        target = event.target.closest('[data-card-edit]')
+        if not target or self.card_busy or not self.can_edit_cards():
+            return
+        cid = str(target.getAttribute('data-card-edit'))
+        card = next((c for c in self.cards if c['id'] == cid), None)
+        if not card:
+            return
+        self.card_edit_id = cid
+        self.card_draft = None
+        for field, key in (('name', 'name'), ('limit', 'credit_limit'), ('day', 'cutoff_day')):
+            element('credit-card-' + field).value = str(card[key])
+        element('credit-card-save').textContent = 'Guardar cambios'
+        show('credit-card-cancel')
+        self.entry_message('credit-card-status', '')
+        element('credit-card-name').focus()
+
+    async def save_card(self, event):
+        if self.card_busy or not self.can_edit_cards():
+            return
+        name = str(element('credit-card-name').value).strip()
+        if not name:
+            self.entry_message('credit-card-status', 'Escribe un nombre para la tarjeta.', 'error')
+            return
+        payload = {'name': name, 'credit_limit': str(element('credit-card-limit').value),
+                   'cutoff_day': int(element('credit-card-day').value)}
+        cid, did, scope = self.card_edit_id, str(element('dashboard').value), self.auth.scope
+        form = element('credit-card-form')
+        form.setAttribute('aria-busy', 'true')
+        for control in form.querySelectorAll('input,button'):
+            control.disabled = True
+        self.card_busy = True
+        self.entry_message('credit-card-status', 'Guardando tarjeta…')
+        current = lambda: self.auth.scope == scope and element('dashboard').value == did and self.authenticated_session
+        try:
+            if cid:
+                rows = await self.planning.request('credit_cards', did, 'PATCH', payload, cid)
+            else:
+                fingerprint = (scope, did, name, Decimal(payload['credit_limit']), payload['cutoff_day'])
+                if self.card_draft is None or fingerprint != self.card_draft[0]:
+                    self.card_draft = (fingerprint, str(uuid4()))
+                new_id = self.card_draft[1]
+                try:
+                    rows = await self.planning.request('credit_cards', did, 'POST', dict(payload, id=new_id, dashboard_id=did or None))
+                except RequestError as exc:
+                    if exc.code != '23505':
+                        raise
+                    rows = await self.planning.request('credit_cards', did, row_id=new_id)
+                    rows = [c for c in rows if c['name'] == name and Decimal(str(c['credit_limit'])) == fingerprint[3]
+                            and c['cutoff_day'] == payload['cutoff_day']]
+            if not rows:
+                raise ValueError('No se pudo guardar la tarjeta.')
+            if current():
+                saved = rows[0]
+                self.cards = [c for c in self.cards if c['id'] != saved['id']] + [saved]
+                self.reset_card_form()
+                self.populate_movement_cards()
+                if element('card-expense').checked and not element('movement-card').value:
+                    element('movement-card').value = saved['id']
+                await self.render(None)
+                self.entry_message('credit-card-status', 'Tarjeta guardada.', 'success')
+        except (RequestError, ValueError):
+            if current():
+                self.entry_message('credit-card-status', 'No pudimos confirmar el guardado. Verifica tu conexión y reintenta.', 'error')
+        finally:
+            self.card_busy = False
+            form.removeAttribute('aria-busy')
+            for control in form.querySelectorAll('input,button'):
+                control.disabled = False
+
     def populate_category_filter(self):
         select = element('category-filter')
         previous = str(select.value)
@@ -876,6 +1064,7 @@ class Application:
             element(name + '-bar').style.width = f'{width:.2f}%'
             element(name + '-chart-value').textContent = f'${value:,.2f}'
         element('comparison-chart').setAttribute('aria-label', f'Ingresos ${income:,.2f}; gastos ${expenses:,.2f}')
+        self.render_cards(selected)
         self.render_budget(selected)
         goals_month = month or date.today().isoformat()[:7]
         self.render_goals([m for m in selected if m['occurred_on'][:7] == goals_month], goals_month)
@@ -892,7 +1081,9 @@ class Application:
             amount_class, sign = {'ingreso': ('positive', '+'), 'gasto': ('negative', '−'), 'ahorro': ('saving', '')}[movement_type]
             actions = f"<button type='button' data-action='edit' data-id='{int(m['id'])}'>Editar</button><button type='button' data-action='delete' data-id='{int(m['id'])}'>Eliminar</button>" if can_edit else ""
             category_label = ('Ingreso directo: ' + m['budget_bucket']) if m.get('budget_bucket') else m['category']
-            rows.append(f"<tr><td>{escape(m['description'])}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={amount_class}>{sign} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
+            paid_by_card = m.get('card_id')
+            card_tag = " <span class='tag'>Tarjeta</span>" if paid_by_card else ''
+            rows.append(f"<tr><td>{escape(m['description'])}{card_tag}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={amount_class}>{sign} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
     def render_budget(self, movements):
         income, totals, unclassified, directed = budget_summary(movements)
@@ -1118,8 +1309,14 @@ class Application:
         confirmed = False
         message = 'Ingreso directo guardado.' if direct else 'Movimiento actualizado.' if edit_id else 'Movimiento guardado.'
         try:
-            await self.repo.request('/' + str(edit_id) if edit_id else '',
-                                    'PATCH' if edit_id else 'POST', payload, intent=intent)
+            if edit_id:
+                body = dict(payload)
+                did = body.pop('dashboard_id') or ''
+                rows = await self.planning.request('movements', did, 'PATCH', body, str(edit_id))
+                if not rows:
+                    raise RequestError('No se pudo actualizar este movimiento.', status=403)
+            else:
+                await self.repo.request(method='POST', body=payload, intent=intent)
             confirmed = True
             show(overlay_id, False)
             if intent:
@@ -1167,6 +1364,7 @@ class Application:
             button.removeAttribute('aria-busy')
             button.textContent = '+ Guardar movimiento' if confirmed and not direct and self.edit_id is None else original_label
             self.movement_busy = False
+            self.sync_card_expense()
 
     async def add_direct_income(self, event):
         if self.movement_busy:
@@ -1201,6 +1399,10 @@ class Application:
 
     async def change_movement_kind(self, event):
         self.sync_movement_kind()
+        if element('kind').value != 'gasto':
+            element('card-expense').checked = False
+            element('movement-card').value = ''
+        self.sync_card_expense()
 
     async def save(self, event):
         if self.movement_busy:
@@ -1212,12 +1414,20 @@ class Application:
             raise ValueError('Elige una categoría de ahorro.')
         if not description or not category: raise ValueError('Completa la descripción y la categoría.')
         payload={'kind':'gasto' if kind == 'ahorro' else kind,'description':description,'category':category,'amount':element('amount').value,'occurred_on':element('date').value,'dashboard_id':element('dashboard').value or None}
+        if kind == 'gasto' and element('card-expense').checked:
+            card = str(element('movement-card').value)
+            if self.cards_scope != element('dashboard').value or not any(c['id'] == card for c in self.cards):
+                self.entry_message('movement-form-status', 'Elige una tarjeta de este espacio.', 'error')
+                return
+            payload['card_id'] = card
+        elif self.edit_id:
+            payload['card_id'] = None
         if self.edit_id:
             original = next((m for m in self.movements if int(m['id']) == self.edit_id), None)
             if original and original.get('budget_bucket') and payload['kind'] == 'ingreso': payload['budget_bucket'] = original['budget_bucket']
         await self.submit_entry(payload, edit_id=self.edit_id)
     async def cancel(self,event):
-        self.edit_id=None; element('movement-form').reset(); self.sync_movement_kind(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
+        self.edit_id=None; element('movement-form').reset(); self.sync_card_expense(); self.sync_movement_kind(); element('date').value=date.today().isoformat(); element('form-title').textContent='Nuevo movimiento'; element('save').textContent='+   Guardar movimiento'; show('cancel',False)
     async def row_action(self,event):
         if self.movement_busy:
             return
@@ -1231,7 +1441,11 @@ class Application:
             if not window.confirm('¿Deseas eliminar este movimiento?'): return
             await self.repo.request('/'+str(mid),'DELETE'); await self.load(); notice('Movimiento eliminado.')
         elif action=='edit':
+            if item.get('card_id') and self.cards_scope != element('dashboard').value:
+                raise ValueError('No pudimos cargar las tarjetas. Recarga el espacio antes de editar.')
             self.edit_id=mid
+            element('card-expense').checked = bool(item.get('card_id'))
+            element('movement-card').value = item.get('card_id') or ''
             category = item['category']
             select = element('category')
             if not any(str(option.value) == category for option in select.options):
@@ -1242,6 +1456,7 @@ class Application:
                 select.appendChild(option)
             element('kind').value = movement_kind(item)
             self.sync_movement_kind()
+            self.sync_card_expense()
             for field,key in [('description','description'),('category','category'),('amount','amount'),('date','occurred_on')]:
                 element(field).value = str(item[key])
             element('form-title').textContent='Editar movimiento'; element('save').textContent='Guardar cambios'; show('cancel',True)
