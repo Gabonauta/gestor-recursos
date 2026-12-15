@@ -580,6 +580,8 @@ class Application:
         self.card_edit_id = None
         self.card_busy = False
         self.card_draft = None
+        self.quick_card_pending = None
+        self.quick_card_busy = False
         self.goals = []
         self.goals_scope = None
         self.goal_edit_id = None
@@ -597,7 +599,8 @@ class Application:
         self.auth.on_end = self.session_ended
     def bind(self, name, event, callback):
         def invoke(e):
-            e.preventDefault()
+            if not (name == 'rows' and event == 'click'):
+                e.preventDefault()
             asyncio.ensure_future(self.safe(callback, e))
         proxy = create_proxy(invoke)
         self.proxies.append(proxy)
@@ -623,6 +626,7 @@ class Application:
         document.addEventListener('keydown', dismiss_proxy)
         for name, event, callback in (
             ('card-expense', 'change', self.change_card_expense),
+            ('rows', 'change', self.quick_card_change),
             ('credit-card-form', 'submit', self.save_card),
             ('credit-card-cancel', 'click', self.cancel_card),
             ('credit-cards-list', 'click', self.edit_card),
@@ -757,10 +761,13 @@ class Application:
         self.card_edit_id = None
         self.card_busy = False
         self.card_draft = None
+        self.quick_card_pending = None
+        self.quick_card_busy = False
         self.goals = []
         self.goals_scope = None
         self.reset_goal_form()
         self.reset_card_form()
+        self.quick_card_pending = None
         self.authenticated(False)
         notice('Sesión cerrada.')
 
@@ -797,6 +804,7 @@ class Application:
     async def change_dashboard(self, event):
         self.reset_goal_form()
         self.reset_card_form()
+        self.quick_card_pending = None
         await self.cancel(None)
         self.apply_dashboard_role()
         await self.load()
@@ -1083,8 +1091,102 @@ class Application:
             category_label = ('Ingreso directo: ' + m['budget_bucket']) if m.get('budget_bucket') else m['category']
             paid_by_card = m.get('card_id')
             card_tag = " <span class='tag'>Tarjeta</span>" if paid_by_card else ''
+            if movement_type == 'gasto' and self.can_edit_cards():
+                card_tag = self.quick_card_control(m)
             rows.append(f"<tr><td>{escape(m['description'])}{card_tag}</td><td><span class='tag'>{escape(category_label)}</span></td><td>{escape(m['occurred_on'])}</td><td class={amount_class}>{sign} ${Decimal(str(m['amount'])):,.2f}</td><td>{actions}</td></tr>")
         element('rows').innerHTML=''.join(rows); show('empty',not shown)
+    def quick_card_control(self, row):
+        mid = int(row['id'])
+        current = row.get('card_id') or ''
+        pending = self.quick_card_pending == mid
+        name = escape(str(row['description']), quote=True)
+        checked = ' checked' if current or pending else ''
+        disabled = ' disabled' if self.quick_card_busy else ''
+        picker = ''
+        if self.cards and (current or pending):
+            placeholder = '' if current in {card['id'] for card in self.cards} else ' selected'
+            options = [f'<option value="" disabled{placeholder}>Elige tarjeta</option>']
+            for card in sorted(self.cards, key=lambda c: c['name'].casefold()):
+                cid = card['id']
+                selected = ' selected' if cid == current else ''
+                options.append(f'<option value="{escape(cid, quote=True)}"{selected}>{escape(card["name"])}</option>')
+            picker = (f'<select data-quick-card="{mid}" aria-label="Tarjeta de {name}"{disabled}>'
+                      + ''.join(options) + '</select>')
+        return (f'<div class="quick-card"><label class="goal-check"><input type="checkbox" '
+                f'data-quick-check="{mid}" aria-label="Gasto con tarjeta: {name}"{checked}{disabled}> Tarjeta</label>'
+                f'{picker}</div>')
+
+    async def quick_card_change(self, event):
+        control = event.target
+        checkbox = control.getAttribute('data-quick-check')
+        selection = control.getAttribute('data-quick-card')
+        if not (checkbox or selection):
+            return
+        mid = int(checkbox or selection)
+        item = next((m for m in self.movements if int(m['id']) == mid), None)
+        if not item or not self.can_edit_cards() or movement_kind(item) != 'gasto':
+            return
+        status = element('quick-card-status')
+        if self.edit_id == mid or self.movement_busy or self.quick_card_busy:
+            if checkbox:
+                control.checked = bool(item.get('card_id') or self.quick_card_pending == mid)
+            else:
+                control.value = item.get('card_id') or ''
+            status.textContent = 'Termina la edición abierta antes de cambiar la tarjeta.'
+            return
+        valid_ids = {card['id'] for card in self.cards}
+        if checkbox and control.checked:
+            if not valid_ids:
+                control.checked = False
+                status.textContent = 'Agrega primero una tarjeta en este espacio.'
+                element('credit-cards-panel').open = True
+                element('credit-card-name').focus()
+                return
+            if len(valid_ids) > 1:
+                self.quick_card_pending = mid
+                await self.render(None)
+                status.textContent = 'Elige la tarjeta para guardar el cambio.'
+                picker = element('rows').querySelector(f'[data-quick-card="{mid}"]')
+                if picker:
+                    picker.focus()
+                return
+            cid = next(iter(valid_ids))
+        else:
+            cid = str(control.value) if selection else None
+        if cid is not None and cid not in valid_ids:
+            return
+        self.quick_card_pending = None
+        if cid == item.get('card_id'):
+            await self.render(None)
+            status.textContent = ''
+            return
+        scope, did = self.auth.scope, str(element('dashboard').value)
+        current = lambda: self.auth.scope == scope and self.authenticated_session and element('dashboard').value == did
+        self.quick_card_busy = True
+        status.textContent = 'Guardando el cambio de tarjeta…'
+        try:
+            for field in element('rows').querySelectorAll('[data-quick-card],[data-quick-check]'):
+                field.disabled = True
+            rows = await self.planning.request('movements', did, 'PATCH', {'card_id': cid}, str(mid))
+            if not rows:
+                raise ValueError('No se pudo actualizar el movimiento.')
+            if current():
+                for row in self.movements:
+                    if int(row['id']) == mid:
+                        row['card_id'] = rows[0].get('card_id')
+                status.textContent = 'Tarjeta actualizada.' if cid else 'Gasto desmarcado como tarjeta.'
+        except (RequestError, ValueError):
+            if current():
+                status.textContent = 'No se pudo confirmar el cambio de tarjeta. Vuelve a intentar.'
+        finally:
+            self.quick_card_busy = False
+            if self.authenticated_session:
+                await self.render(None)
+                if current():
+                    focus = element('rows').querySelector(f'[data-quick-check="{mid}"]')
+                    if focus:
+                        focus.focus(to_js({'preventScroll': True}, dict_converter=Object.fromEntries))
+
     def render_budget(self, movements):
         income, totals, unclassified, directed = budget_summary(movements)
         cards = []
@@ -1274,7 +1376,7 @@ class Application:
         node.setAttribute('data-tone', tone)
 
     async def submit_entry(self, payload, *, direct=False, edit_id=None):
-        if self.movement_busy:
+        if self.movement_busy or self.quick_card_busy:
             return
         form_id = 'direct-income-form' if direct else 'movement-form'
         status_id = form_id + '-status'

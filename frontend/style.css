@@ -148,3 +148,6 @@ header{display:block;margin-bottom:32px}
 .credit-cards-list{display:grid;gap:.55rem;padding:0;list-style:none;margin:1rem 0}
 .credit-cards-list li{display:flex;align-items:center;justify-content:space-between;gap:.75rem;border-bottom:1px solid #dce7e1;padding:.5rem 0;overflow-wrap:anywhere}
 .credit-cards-list li small{display:block}
+.quick-card{display:flex;align-items:center;flex-wrap:wrap;gap:.2rem .55rem}
+.quick-card .goal-check{font-size:.82rem;min-height:36px;white-space:nowrap}
+.quick-card select{width:auto;min-width:8rem;max-width:14rem;padding:.32rem;font-size:.82rem}
