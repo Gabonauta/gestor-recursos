@@ -347,6 +347,27 @@ def category_filter_token(movement):
     return 'categoria:' + normalize_category(movement.get('category') or '')
 
 
+def budget_group_token(name):
+    return 'grupo:' + normalize_category(name)
+
+
+def category_filter_matches(movement, selected):
+    if selected == 'todos':
+        return True
+    if selected == 'sin-clasificar':
+        return category_needs_review(movement)
+    if selected.startswith('grupo:'):
+        # Use the transactions assigned to the card, not income apportioned by percentage.
+        if movement['kind'] == 'ingreso':
+            group = movement.get('budget_bucket')
+        elif movement['kind'] == 'gasto':
+            group = BUDGET_CATEGORIES.get(normalize_category(movement.get('category') or ''))
+        else:
+            group = None
+        return bool(group and budget_group_token(group) == selected)
+    return category_filter_token(movement) == selected
+
+
 def category_needs_review(movement):
     if movement.get('budget_bucket'):
         return False
@@ -656,7 +677,7 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('category-filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.select_direct_bucket)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('category-filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.budget_card_action)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -1075,8 +1096,13 @@ class Application:
                 '<option value="sin-clasificar">Sin clasificar / Otros</option>']
         html += [f'<option value="{escape(key, quote=True)}">{escape(label)}</option>'
                  for key, label in sorted(options.items(), key=lambda item: normalize_category(item[1]))]
+        groups = {budget_group_token(name): title for name, title, _, _ in BUDGET_GROUPS}
+        html[2:2] = ['<optgroup label="Tarjetas del plan">', *(
+            f'<option value="{escape(key, quote=True)}">{escape(title)}</option>'
+            for key, title in groups.items()
+        ), '</optgroup>']
         select.innerHTML = ''.join(html)
-        select.value = previous if previous in options or previous == 'sin-clasificar' else 'todos'
+        select.value = previous if previous in options or previous in groups or previous == 'sin-clasificar' else 'todos'
 
     async def render(self, event):
         month, kind = element('month').value, element('filter').value
@@ -1096,8 +1122,7 @@ class Application:
         goals_month = month or date.today().isoformat()[:7]
         self.render_goals([m for m in selected if m['occurred_on'][:7] == goals_month], goals_month)
         shown = [m for m in selected if (kind == 'todos' or movement_kind(m) == kind)
-                 and (category == 'todos' or (category == 'sin-clasificar' and category_needs_review(m))
-                      or category_filter_token(m) == category)]
+                 and category_filter_matches(m, category)]
         element('empty').textContent = ('No hay movimientos con estos filtros.' if selected else
                                         'No hay movimientos en este período.')
         rows=[]
@@ -1223,8 +1248,13 @@ class Application:
             ratio = used / limit if limit > 0 else (Decimal('2') if used > 0 else Decimal('0'))
             progress = min(float(ratio * 100), 100)
             direct_button = f"<button type='button' class='direct-add' data-bucket='{escape(name, quote=True)}'>+ Agregar ingreso</button>" if can_edit else ''
+            shortcut = (
+                "<button type='button' class='budget-open' "
+                f"aria-label='Ver movimientos de {escape(title, quote=True)}' aria-controls='movement-list-panel'>"
+                f"{escape(title)} <span aria-hidden='true'>↓</span></button>"
+            )
             if name == 'Ahorro':
-                cards.append(f"<article class='budget-card category-{index} good'><div class='budget-head'><strong>{escape(title)}</strong><span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Ahorro planificado según ingresos</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Ahorro registrado ${used:,.2f}</span></div>{direct_button}</article>")
+                cards.append(f"<article class='budget-card category-{index} good' data-budget-filter='{escape(budget_group_token(name), quote=True)}'><div class='budget-head'>{shortcut}<span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Ahorro planificado según ingresos</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Ahorro registrado ${used:,.2f}</span></div>{direct_button}</article>")
                 continue
             if used > limit:
                 level, label = 'over', 'Límite superado'
@@ -1236,7 +1266,7 @@ class Application:
                 level, label = 'empty', 'Registra ingresos'
             else:
                 level, label = 'good', 'Con margen'
-            cards.append(f"<article class='budget-card category-{index} {level}'><div class='budget-head'><strong>{escape(title)}</strong><span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
+            cards.append(f"<article class='budget-card category-{index} {level}' data-budget-filter='{escape(budget_group_token(name), quote=True)}'><div class='budget-head'>{shortcut}<span>{percent.normalize():f} %</span></div><div class='budget-examples'>{escape(examples)}</div><div class='budget-amount'>${limit:,.2f}</div><div class='budget-caption'>Tope según ingresos del período</div><div class='budget-track'><div style='width:{progress:.1f}%'></div></div><div class='budget-details'><span>Registrado ${used:,.2f}</span><span>{'Excedido' if remaining < 0 else 'Disponible'} ${abs(remaining):,.2f}</span></div><div class='budget-status {level}'><span aria-hidden='true'>●</span> {label}</div>{direct_button}</article>")
         element('budget-cards').innerHTML = ''.join(cards)
         alert = element('budget-alert')
         show('budget-alert', bool(over_names or near_names))
@@ -1379,15 +1409,23 @@ class Application:
         await self.load()
         notice('Porcentajes guardados para este espacio.')
 
-    async def select_direct_bucket(self, event):
-        if self.movement_busy:
+    async def budget_card_action(self, event):
+        button = event.target.closest('[data-bucket]')
+        if button:
+            if not self.movement_busy:
+                element('direct-bucket').value = button.getAttribute('data-bucket')
+                element('direct-income-details').open = True
+                element('direct-income-form').scrollIntoView()
+                element('direct-amount').focus()
             return
-        bucket = event.target.getAttribute('data-bucket')
-        if bucket:
-            element('direct-bucket').value = bucket
-            element('direct-income-details').open = True
-            element('direct-income-form').scrollIntoView()
-            element('direct-amount').focus()
+        if event.target.closest('a, input, select, button:not(.budget-open)'):
+            return
+        card = event.target.closest('[data-budget-filter]')
+        if card:
+            element('filter').value = 'todos'
+            element('category-filter').value = card.getAttribute('data-budget-filter')
+            await self.render(None)
+            reveal_form('movements-title')
 
     def entry_message(self, status_id, message, tone='pending'):
         node = element(status_id)

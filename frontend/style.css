@@ -151,3 +151,11 @@ header{display:block;margin-bottom:32px}
 .quick-card{display:flex;align-items:center;flex-wrap:wrap;gap:.2rem .55rem}
 .quick-card .goal-check{font-size:.82rem;min-height:36px;white-space:nowrap}
 .quick-card select{width:auto;min-width:8rem;max-width:14rem;padding:.32rem;font-size:.82rem}
+/* The card accepts pointer input; its native button supports the keyboard. */
+.budget-card[data-budget-filter]{cursor:pointer}
+.budget-card[data-budget-filter]:hover .budget-open{text-decoration:underline}
+.budget-card .budget-open{display:block;align-self:flex-start;text-align:left;background:transparent;color:inherit;padding:0;border:0;border-radius:0;font-size:13px;font-weight:700;line-height:1.45}
+.budget-card .budget-open:hover{background:transparent;text-decoration:underline}
+.budget-open span{color:#355e45;padding-inline-start:3px}
+.budget-open:focus-visible{outline:2px solid #315a46;outline-offset:3px}
+#movements-title{scroll-margin-block-start:24px}
