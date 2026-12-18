@@ -141,14 +141,13 @@ class AuthService:
         return await self.http.request(self.config['supabase_url'].rstrip('/') + '/auth/v1/' + path,
                                        'POST', headers, body)
 
-    async def login(self, email, password, signup=False):
-        path = 'signup' if signup else 'token?grant_type=password'
+    async def login(self, email, password):
         try:
-            return await self.auth_request(path, {'email': email, 'password': password})
+            return await self.auth_request('token?grant_type=password', {'email': email, 'password': password})
         except RequestError as exc:
-            if not signup and exc.code == 'invalid_credentials':
+            if exc.code == 'invalid_credentials':
                 raise ValueError('El correo o la contraseña no son correctos.') from None
-            if not signup and exc.code == 'email_not_confirmed':
+            if exc.code == 'email_not_confirmed':
                 raise ValueError('Confirma tu correo antes de iniciar sesión.') from None
             raise
 
@@ -677,7 +676,7 @@ class Application:
             ('notification-dialog', 'close', self.notifications.restore_focus),
         ):
             self.bind(name, event, callback)
-        for name, event, callback in [('auth-form','submit',self.login),('signup','click',self.signup),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('category-filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.budget_card_action)]: self.bind(name,event,callback)
+        for name, event, callback in [('auth-form','submit',self.login),('retry-session','click',self.restore_session),('restore-logout','click',self.logout),('logout','click',self.logout),('movement-form','submit',self.save),('kind','change',self.change_movement_kind),('cancel','click',self.cancel),('filter','change',self.render),('category-filter','change',self.render),('month','change',self.render),('rows','click',self.row_action),('dashboard','change',self.change_dashboard),('create-dashboard','click',self.create_dashboard),('set-default-dashboard','click',self.set_default_dashboard),('delete-dashboard','click',self.delete_dashboard),('add-member','click',self.add_member),('goal-form','submit',self.save_goal),('goal-list','click',self.goal_action),('goal-cancel','click',self.cancel_goal),('percent-form','submit',self.save_percents),('direct-income-form','submit',self.add_direct_income),('budget-cards','click',self.budget_card_action)]: self.bind(name,event,callback)
         element('date').value = date.today().isoformat()
         element('direct-date').value = date.today().isoformat()
         element('month').value = date.today().isoformat()[:7]
@@ -711,7 +710,7 @@ class Application:
     def set_auth_busy(self, busy):
         self.auth_busy = busy
         element('auth-form').setAttribute('aria-busy', 'true' if busy else 'false')
-        for name in ('email', 'password', 'signin', 'signup', 'retry-session', 'restore-logout'):
+        for name in ('email', 'password', 'signin', 'retry-session', 'restore-logout'):
             element(name).disabled = busy
     async def open_session(self):
         progress('Cargando tu espacio…')
@@ -733,14 +732,14 @@ class Application:
             window.goalPush.start(to_js(settings, dict_converter=Object.fromEntries),
                                   record['access_token'])
         asyncio.create_task(self.notifications.follow_push())
-    async def run_auth(self, credentials=None, signup=False):
+    async def run_auth(self, credentials=None):
         if self.auth_busy: return
         self.set_auth_busy(True)
         show('session-recovery', False)
         if not credentials:
             show('auth', False)
         notice('')
-        progress('Creando cuenta…' if signup else 'Iniciando sesión…' if credentials else 'Restaurando tu sesión…')
+        progress('Iniciando sesión…' if credentials else 'Restaurando tu sesión…')
 
         async def mark_slow():
             await asyncio.sleep(5)
@@ -748,14 +747,11 @@ class Application:
 
         async def attempt():
             if credentials:
-                data = await self.auth.login(*credentials, signup=signup)
+                data = await self.auth.login(*credentials)
                 if not isinstance(data, dict):
                     raise ValueError('No pudimos verificar la respuesta de inicio de sesión. Vuelve a intentar.')
                 token = data.get('access_token')
                 if not token:
-                    if signup:
-                        notice('Revisa tu correo y confirma tu cuenta antes de iniciar sesión.')
-                        return
                     raise ValueError('El servicio no devolvió una sesión válida. Vuelve a intentar.')
                 self.auth.retain(data, uuid4().hex)
                 element('password').value = ''
@@ -782,12 +778,11 @@ class Application:
                 show('session-recovery', saved)
             self.set_auth_busy(False)
     async def restore_session(self, event=None): await self.run_auth()
-    async def do_auth(self, signup=False):
+    async def do_auth(self):
         email, password = element('email').value.strip(), element('password').value
         if not email or len(password) < 6: raise ValueError('Introduce tu correo y una contraseña de al menos 6 caracteres.')
-        await self.run_auth((email, password), signup)
+        await self.run_auth((email, password))
     async def login(self, event): await self.do_auth()
-    async def signup(self, event): await self.do_auth(True)
     def update_push_token(self, token):
         if getattr(window, 'goalPush', None):
             window.goalPush.updateToken(token)
