@@ -271,21 +271,40 @@ class MovementIntentKeys:
 
 
 class MovementRepository:
-    def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
-    async def request(self, path='', method='GET', body=None, dashboard_id=None, *, intent=None):
-        token = await self.auth.access_token()
-        suffix = ('?dashboard_id=' + dashboard_id) if dashboard_id else ''
-        headers = {'Authorization': 'Bearer ' + str(token), 'Content-Type': 'application/json'}
-        if intent:
-            # Send retryable creates to the transactional RPC. Do not fall back to
-            # an older API revision that might insert without honoring the key.
-            headers['apikey'] = self.config['supabase_publishable_key']
-            args = {'p_key': intent, 'p_budget_bucket': None, **{f'p_{k}': v for k, v in body.items()}}
-            function = 'create_card_movement_once' if body.get('card_id') else 'create_movement_once'
-            url = self.config['supabase_url'].rstrip('/') + '/rest/v1/rpc/' + function
-            return await self.http.request(url, 'POST', headers, args)
-        return await self.http.request(self.config['api_url'].rstrip('/') + '/movements' + path + suffix,
-                                       method, headers, body)
+    def __init__(self, http, config, auth):
+        self.http, self.auth = http, auth
+        self.base = config['supabase_url'].rstrip('/') + '/rest/v1/'
+        self.key = config['supabase_publishable_key']
+
+    async def headers(self):
+        return {'apikey': self.key, 'Authorization': 'Bearer ' + await self.auth.access_token()}
+
+    async def list(self, dashboard_id=None):
+        scope = 'eq.' + str(dashboard_id) if dashboard_id else 'is.null'
+        path = 'movements?select=*&dashboard_id=' + scope + '&order=occurred_on.desc,created_at.desc'
+        return await self.http.request(self.base + path, headers=await self.headers())
+
+    async def rpc(self, name, args):
+        headers = await self.headers()
+        headers['Content-Type'] = 'application/json'
+        return await self.http.request(self.base + 'rpc/' + name, 'POST', headers, args)
+
+    async def create(self, payload, intent):
+        if not intent:
+            raise ValueError('No se pudo identificar el envío. Vuelve a intentar.')
+        args = {'p_key': intent, 'p_budget_bucket': None, **{f'p_{k}': v for k, v in payload.items()}}
+        name = 'create_card_movement_once' if payload.get('card_id') else 'create_movement_once'
+        return await self.rpc(name, args)
+
+    async def update(self, movement_id, payload):
+        args = {'p_id': movement_id, **{f'p_{k}': v for k, v in payload.items()}}
+        if await self.rpc('goal_update_movement', args) is not True:
+            raise RequestError('No se pudo confirmar la actualización.')
+
+    async def delete(self, movement_id, dashboard_id):
+        if await self.rpc('goal_delete_movement', {'p_id': movement_id, 'p_dashboard_id': dashboard_id or None}) is not True:
+            raise RequestError('No se pudo confirmar la eliminación.')
+
 
 class DashboardRepository:
     def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
@@ -873,7 +892,7 @@ class Application:
             self.cards_scope = None
             self.sync_card_expense()
         movements, goals, settings, cards = await asyncio.gather(
-            self.repo.request(dashboard_id=did),
+            self.repo.list(did),
             self.planning.request('financial_goals', did),
             self.planning.request('budget_settings', did),
             self.fetch_cards(did),
@@ -1412,13 +1431,9 @@ class Application:
         message = 'Ingreso directo guardado.' if direct else 'Movimiento actualizado.' if edit_id else 'Movimiento guardado.'
         try:
             if edit_id:
-                body = dict(payload)
-                did = body.pop('dashboard_id') or ''
-                rows = await self.planning.request('movements', did, 'PATCH', body, str(edit_id))
-                if not rows:
-                    raise RequestError('No se pudo actualizar este movimiento.', status=403)
+                await self.repo.update(edit_id, payload)
             else:
-                await self.repo.request(method='POST', body=payload, intent=intent)
+                await self.repo.create(payload, intent)
             confirmed = True
             show(overlay_id, False)
             if intent:
@@ -1441,6 +1456,8 @@ class Application:
                 return
             if confirmed:
                 self.entry_message(status_id, message + ' No se pudo actualizar la lista. Vuelve a abrir el espacio.', 'success')
+            elif exc.status == 404 and edit_id:
+                self.entry_message(status_id, 'Este movimiento ya no está disponible en este espacio. Tus datos siguen en el formulario.', 'error')
             elif exc.status == 410:
                 self.entry_message(status_id, 'Este envío ya se procesó, pero el movimiento ya no está disponible. No se creó otra copia.', 'error')
             elif exc.status == 409:
@@ -1541,7 +1558,13 @@ class Application:
         if not item: return
         if action=='delete':
             if not window.confirm('¿Deseas eliminar este movimiento?'): return
-            await self.repo.request('/'+str(mid),'DELETE'); await self.load(); notice('Movimiento eliminado.')
+            await self.repo.delete(mid, element('dashboard').value)
+            try:
+                await self.load()
+            except RequestError:
+                notice('Movimiento eliminado. No se pudo actualizar la lista; vuelve a abrir el espacio.')
+            else:
+                notice('Movimiento eliminado.')
         elif action=='edit':
             if item.get('card_id') and self.cards_scope != element('dashboard').value:
                 raise ValueError('No pudimos cargar las tarjetas. Recarga el espacio antes de editar.')
@@ -1568,7 +1591,7 @@ class Application:
 async def main():
     try:
         config=await HttpClient().request('config.json')
-        if not all(config.get(k) for k in ('supabase_url','supabase_publishable_key','api_url')):
+        if not all(config.get(k) for k in ('supabase_url','supabase_publishable_key')):
             window.goalBoot.fail('No pudimos cargar la configuración de Goal. Vuelve a intentar.'); return
         app=Application(config)
         window.claro_app = 'ready'

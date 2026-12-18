@@ -4,57 +4,22 @@ Aplicación de finanzas personales en español y USD. Permite crear una cuenta, 
 
 ## Arquitectura
 
-- **Frontend**: HTML/CSS y Python con PyScript, publicable como archivos estáticos en GitHub Pages.
-- **Backend**: Python/FastAPI, desplegado en un servicio que ejecute Python (GitHub Pages no ejecuta servidores).
-- **Datos y autenticación**: Supabase PostgreSQL y Auth. La API reenvía el token del usuario; RLS limita todas las operaciones a sus propios registros.
-- El cliente HTTP, la autenticación, el repositorio y la interfaz tienen responsabilidades separadas. La API depende de una abstracción de repositorio, que facilita su sustitución y prueba.
+- **Frontend**: HTML/CSS y Python con PyScript, publicado en GitHub Pages.
+- **Backend**: Supabase Auth, Data API y funciones de PostgreSQL. Goal consulta movimientos con el JWT del usuario y usa RPC para altas idempotentes, ediciones y eliminaciones. Las políticas RLS conservan los permisos del espacio.
+- **Datos**: se mantienen en el mismo proyecto Supabase. No se necesita Render ni una nueva Edge Function para los movimientos. `backend/` conserva la API FastAPI anterior como referencia y reversión, pero el frontend no la usa.
 
-## 1. Supabase
+## Configuración y despliegue
 
-Crea un proyecto y ejecuta `supabase/schema.sql` una sola vez desde el editor SQL. Habilita el inicio con correo y contraseña. Configura en Auth las URL públicas de la aplicación para confirmación de correo. Toma la URL del proyecto y la clave **publishable** (o anon antigua). Nunca uses una clave secret/service_role en el frontend ni en este backend. Las políticas RLS son obligatorias.
-
-## 2. API Python
-
-Requiere Python 3.10 o superior. Desde `backend`:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-export SUPABASE_URL='https://TU-PROYECTO.supabase.co'
-export SUPABASE_PUBLISHABLE_KEY='TU_CLAVE_PUBLICA'
-export ALLOWED_ORIGINS='http://localhost:8000,https://TU-USUARIO.github.io'
-uvicorn main:app --host 0.0.0.0 --port 8001
-```
-
-En producción aloja este servidor en un servicio Python con HTTPS y define esas variables de entorno. Sustituye el origen de ejemplo por el origen real del frontend. No uses `*` como origen ni claves privilegiadas.
-
-## 3. Frontend
-
-Edita `frontend/config.json`, con la URL y clave pública de Supabase y la URL HTTPS del backend, sin barra final. Estas configuraciones se publican en el navegador; solo se admiten valores públicos.
-
-```json
-{"supabase_url":"https://TU-PROYECTO.supabase.co","supabase_publishable_key":"TU_CLAVE_PUBLICA","api_url":"https://TU-API.example.com"}
-```
-
-Para probar localmente, desde `frontend` ejecuta `python3 -m http.server 8000`, abre `http://localhost:8000` e inicia la API. PyScript y sus recursos se descargan de internet. La sesión se mantiene en la pestaña actual; al expirar inicia sesión de nuevo.
-
-## 4. GitHub Pages
-
-Sube el proyecto a la rama `main` de un repositorio. En **Settings → Pages → Build and deployment**, selecciona **GitHub Actions**. El workflow incluido publica `frontend` en cada push. Configura además en Supabase Auth la URL resultante y en el backend el origen correspondiente. El frontend no funcionará hasta configurar tanto Supabase como la API pública.
-
-## Estructura
-
-`frontend/app.py`: interfaz y cliente; `backend/main.py`: API y repositorio; `supabase/schema.sql`: tabla y políticas; `.github/workflows/pages.yml`: publicación.
-
-API desplegada en Render: https://gestor-recursos.onrender.com/health
+1. En un proyecto nuevo, configura Supabase Auth (correo y contraseña y URL pública), aplica `supabase/schema.sql` y las migraciones de espacios, presupuesto y movimientos en orden de dependencia. En un proyecto existente, aplica primero la migración `goal_supabase_movement_api` después de tarjetas e idempotencia. Conserva RLS y prueba el acceso de dueño, editor y lector.
+2. Configura `frontend/config.json` con `supabase_url` y `supabase_publishable_key`. Para Web Push, agrega solo `web_push_vapid_public_key`. No uses una clave privilegiada en el cliente.
+3. Para probar, ejecuta `python3 -m http.server 8000 --directory frontend` y abre `http://localhost:8000`. PyScript descarga sus recursos de internet. Goal restaura la sesión guardada cuando sigue siendo válida.
+4. Publica `frontend` con GitHub Actions desde `main`. Aplica y verifica los RPC antes de publicar el cambio de frontend. El workflow está en `.github/workflows/pages.yml`.
 
 ### Notificaciones de espacios compartidos
 
 Antes de publicar el frontend de notificaciones, aplica
 `supabase/migrations/20261209_movement_notifications.sql` en Supabase, después
-de las migraciones anteriores de espacios, objetivos y presupuesto. No se
-requieren cambios en Render. Solo las inserciones posteriores a la migración
+de las migraciones anteriores de espacios, objetivos y presupuesto. Solo las inserciones posteriores a la migración
 en espacios compartidos generan avisos. Los miembros actuales (incluidos los
 lectores) tienen acceso al historial de su espacio y cada uno conserva su
 propio estado de lectura. No se crean avisos para movimientos personales.
@@ -102,8 +67,7 @@ pueden bloquear el aviso.
    llegue a la otra cuenta. Confirma también que tocar el aviso inicia sesión
    si corresponde y abre el movimiento correcto.
 
-Este flujo no requiere contratar un proveedor de notificaciones aparte ni
-cambios en Render. El cron puede producir como máximo 44.640 invocaciones de
+Este flujo no requiere contratar un proveedor de notificaciones aparte. El cron puede producir como máximo 44.640 invocaciones de
 la función en un mes de 31 días (una por minuto con trabajo), además del uso
 habitual de la organización. Revisa los límites de Supabase antes de activar
 el servicio. Para suspender el envío, ejecuta
