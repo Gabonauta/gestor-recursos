@@ -272,6 +272,17 @@ class MovementIntentKeys:
 
 class MovementRepository:
     def __init__(self, http, config, auth): self.http, self.config, self.auth = http, config, auth
+
+    async def list(self, dashboard_id=None):
+        # Use the same user JWT, row policies, filter and sort as the Render GET.
+        # Loading a space must not depend on the API used for edits and deletions.
+        headers = {'apikey': self.config['supabase_publishable_key'],
+                   'Authorization': 'Bearer ' + await self.auth.access_token()}
+        scope = 'eq.' + str(dashboard_id) if dashboard_id else 'is.null'
+        url = (self.config['supabase_url'].rstrip('/') + '/rest/v1/movements'
+               + '?select=*&dashboard_id=' + scope + '&order=occurred_on.desc,created_at.desc')
+        return await self.http.request(url, headers=headers)
+
     async def request(self, path='', method='GET', body=None, dashboard_id=None, *, intent=None):
         token = await self.auth.access_token()
         suffix = ('?dashboard_id=' + dashboard_id) if dashboard_id else ''
@@ -873,7 +884,7 @@ class Application:
             self.cards_scope = None
             self.sync_card_expense()
         movements, goals, settings, cards = await asyncio.gather(
-            self.repo.request(dashboard_id=did),
+            self.repo.list(dashboard_id=did),
             self.planning.request('financial_goals', did),
             self.planning.request('budget_settings', did),
             self.fetch_cards(did),
