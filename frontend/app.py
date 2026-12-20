@@ -376,6 +376,14 @@ class MovementRepository:
         if await self.rpc('goal_update_movement', args) is not True:
             raise RequestError('No se pudo confirmar la actualización.')
 
+    async def set_card_posted_on(self, movement_id, dashboard_id, card_id, posted_on):
+        result = await self.rpc('goal_set_card_posted_on', {
+            'p_id': movement_id, 'p_dashboard_id': dashboard_id or None,
+            'p_card_id': card_id, 'p_posted_on': posted_on,
+        })
+        if result is not True:
+            raise RequestError('No se pudo confirmar la fecha de contabilización.')
+
     async def delete(self, movement_id, dashboard_id):
         if await self.rpc('goal_delete_movement', {'p_id': movement_id, 'p_dashboard_id': dashboard_id or None}) is not True:
             raise RequestError('No se pudo confirmar la eliminación.')
@@ -699,6 +707,8 @@ class Application:
         self.card_entry_edit = None
         self.card_entry_intent = None
         self.card_entry_busy = False
+        self.card_posting_edit = None
+        self.card_posting_busy = False
         self.cards = []
         self.cards_scope = None
         self.card_edit_id = None
@@ -759,6 +769,8 @@ class Application:
             ('card-entry-form', 'submit', self.save_card_entry),
             ('card-entry-cancel', 'click', self.cancel_card_entry),
             ('card-cycle-rows', 'click', self.card_entry_action),
+            ('card-posting-form', 'submit', self.save_card_posting),
+            ('card-posting-cancel', 'click', self.cancel_card_posting),
             ('notification-widget', 'toggle', self.notifications.toggle),
             ('notification-more', 'click', self.notifications.older),
             ('notification-list', 'click', self.notifications.open),
@@ -898,6 +910,7 @@ class Application:
         self.card_cycle_active = ''
         self.card_cycle_selected = ''
         self.reset_card_entry()
+        self.reset_card_posting()
         self.render_card_cycles()
         self.quick_card_pending = None
         self.authenticated(False)
@@ -1121,10 +1134,12 @@ class Application:
         self.card_cycle_active = str(element('card-cycle-card').value)
         self.card_cycle_selected = ''
         self.reset_card_entry()
+        self.reset_card_posting()
         self.render_card_cycles()
 
     async def change_cycle_period(self, event):
         self.card_cycle_selected = str(element('card-cycle-period').value)
+        self.reset_card_posting()
         self.render_card_cycles()
 
     def render_card_cycles(self):
@@ -1132,6 +1147,7 @@ class Application:
         if self.card_cycle_scope != did:
             self.card_cycle_scope, self.card_cycle_active, self.card_cycle_selected = did, '', ''
             self.reset_card_entry()
+            self.reset_card_posting()
             element('card-entry-panel').open = False
         cards = sorted(self.cards, key=lambda row: row['name'].casefold()) if self.cards_scope == did else []
         show('card-cycle-content', bool(cards))
@@ -1145,6 +1161,7 @@ class Application:
         if cid != self.card_cycle_active:
             self.card_cycle_active, self.card_cycle_selected = cid, ''
             self.reset_card_entry()
+            self.reset_card_posting()
         card_select = element('card-cycle-card')
         card_select.innerHTML = ''.join(f'<option value="{escape(c["id"], quote=True)}">{escape(c["name"])}</option>' for c in cards)
         card_select.value = cid
@@ -1152,8 +1169,10 @@ class Application:
         today = date.today()
         current = cutoff_for_day(today, cutoff)
         ledger_ready = self.card_entries_scope == did
-        editable = ledger_ready and self.can_edit_cards()
-        purchases = [dict(kind='purchase', day=date.fromisoformat(m['occurred_on']),
+        can_edit_card = self.can_edit_cards()
+        editable = ledger_ready and can_edit_card
+        purchases = [dict(kind='purchase', day=date.fromisoformat(m.get('card_posted_on') or m['occurred_on']),
+                          original_day=date.fromisoformat(m['occurred_on']), movement_id=int(m['id']),
                           amount=Decimal(str(m['amount'])), note=m['description'])
                      for m in self.movements if m.get('card_id') == cid and movement_kind(m) == 'gasto']
         entries = [dict(id=e['id'], kind=e['kind'], day=date.fromisoformat(e['occurred_on']),
@@ -1197,14 +1216,25 @@ class Application:
                 rid = escape(row['id'], quote=True)
                 actions = (f'<div class="goal-actions"><button type="button" class="outline" data-entry-edit="{rid}">Editar</button>'
                            f'<button type="button" class="outline" data-entry-delete="{rid}">Eliminar</button></div>')
+            day_label = f'{row["day"]:%d/%m/%Y}'
+            if row['kind'] == 'purchase':
+                if row['day'] != row['original_day']:
+                    day_label = f'Gasto: {row["original_day"]:%d/%m/%Y} · Contabilizado: {row["day"]:%d/%m/%Y}'
+                if can_edit_card:
+                    actions = (f'<button type="button" class="outline" data-card-posting="{row["movement_id"]}">'
+                               'Fecha de contabilización</button>')
             html.append(f'<li><div><strong>{CARD_ENTRY_LABELS[row["kind"]]}{note}</strong>'
-                        f'<small>{row["day"]:%d/%m/%Y} · {money(row["amount"], row["kind"] == "credit")}</small></div>{actions}</li>')
+                        f'<small>{day_label} · {money(row["amount"], row["kind"] == "credit")}</small></div>{actions}</li>')
         element('card-cycle-rows').innerHTML = ''.join(html) or '<li>No hay movimientos registrados en este ciclo.</li>'
         show('card-entry-panel', editable)
 
     async def card_entry_action(self, event):
-        button = event.target.closest('[data-entry-edit], [data-entry-delete]')
-        if not button or self.card_entry_busy or not self.can_edit_cards():
+        button = event.target.closest('[data-entry-edit], [data-entry-delete], [data-card-posting]')
+        if not button or self.card_entry_busy or self.card_posting_busy or not self.can_edit_cards():
+            return
+        posting = button.getAttribute('data-card-posting')
+        if posting:
+            self.open_card_posting(int(posting))
             return
         edit = button.getAttribute('data-entry-edit')
         rid = str(edit or button.getAttribute('data-entry-delete'))
@@ -1222,6 +1252,73 @@ class Application:
             element('card-entry-kind').focus()
         elif window.confirm('¿Eliminar este registro de la tarjeta? El saldo se volverá a calcular.'):
             await self.write_card_entry('DELETE', rid)
+
+    def reset_card_posting(self):
+        self.card_posting_edit = None
+        element('card-posting-form').reset()
+        show('card-posting-form', False)
+        self.entry_message('card-posting-status', '')
+
+    async def cancel_card_posting(self, event):
+        if not self.card_posting_busy:
+            self.reset_card_posting()
+            element('card-cycle-period').focus()
+
+    def open_card_posting(self, mid):
+        cid = self.card_cycle_active
+        row = next((m for m in self.movements if int(m['id']) == mid and m.get('card_id') == cid), None)
+        if not row or not self.can_edit_cards():
+            return
+        self.reset_card_posting()
+        self.card_posting_edit = mid
+        element('card-posting-title').textContent = f'Fecha bancaria: {row["description"]}'
+        field = element('card-posting-date')
+        field.min = row['occurred_on']
+        field.max = date.today().isoformat()
+        field.value = row.get('card_posted_on') or ''
+        show('card-posting-form')
+        field.focus()
+
+    async def save_card_posting(self, event):
+        mid, cid = self.card_posting_edit, self.card_cycle_active
+        did, account = str(element('dashboard').value), self.auth.scope
+        if mid is None or self.card_posting_busy or not self.can_edit_cards():
+            return
+        row = next((m for m in self.movements if int(m['id']) == mid and m.get('card_id') == cid), None)
+        card = next((c for c in self.cards if c['id'] == cid), None)
+        if not row or not card:
+            self.reset_card_posting()
+            return
+        value = str(element('card-posting-date').value) or None
+        if value and not date.fromisoformat(row['occurred_on']) <= date.fromisoformat(value) <= date.today():
+            self.entry_message('card-posting-status', 'La fecha debe estar entre la compra y hoy.', 'error')
+            return
+        self.card_posting_busy = True
+        controls = ('card-posting-save', 'card-posting-cancel', 'card-posting-date')
+        for name in controls:
+            element(name).disabled = True
+        self.entry_message('card-posting-status', 'Guardando fecha…')
+        changed_scope = lambda: (str(element('dashboard').value) != did or self.auth.scope != account)
+        try:
+            await self.repo.set_card_posted_on(mid, did, cid, value)
+            if not changed_scope():
+                for m in self.movements:
+                    if int(m['id']) == mid and m.get('card_id') == cid:
+                        m['card_posted_on'] = value
+                if self.card_cycle_active == cid and self.card_posting_edit == mid:
+                    cutoff = cutoff_for_day(date.fromisoformat(value or row['occurred_on']), int(card['cutoff_day']))
+                    self.card_cycle_selected = cutoff.isoformat()
+                    self.reset_card_posting()
+                    self.render_card_cycles()
+                    element('card-cycle-period').focus()
+                    self.entry_message('card-posting-status', f'Fecha guardada. Compra incluida en el corte del {cutoff:%d/%m/%Y}.')
+        except RequestError as exc:
+            if not changed_scope() and self.card_posting_edit == mid:
+                self.entry_message('card-posting-status', str(exc), 'error')
+        finally:
+            self.card_posting_busy = False
+            for name in controls:
+                element(name).disabled = False
 
     async def save_card_entry(self, event):
         if self.card_entry_busy or not self.can_edit_cards():
