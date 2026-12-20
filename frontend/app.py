@@ -1,7 +1,8 @@
 """Interfaz Python ejecutada en el navegador mediante PyScript."""
 import asyncio
 import json
-from datetime import date
+from calendar import monthrange
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP, ROUND_UP
 from html import escape
 from hashlib import sha256
@@ -269,6 +270,81 @@ class MovementIntentKeys:
         self.write(entries)
 
 
+async def list_pages(http, url, headers):
+    rows, size = [], 500
+    while True:
+        page = await http.request(f'{url}&limit={size}&offset={len(rows)}', headers=headers)
+        rows.extend(page)
+        if len(page) < size:
+            return rows
+
+
+def cutoff_in_month(reference, cutoff_day):
+    return reference.replace(day=min(cutoff_day, monthrange(reference.year, reference.month)[1]))
+
+
+def cutoff_for_day(day, cutoff_day):
+    current = cutoff_in_month(day, cutoff_day)
+    if day <= current:
+        return current
+    return cutoff_in_month(day.replace(day=28) + timedelta(days=4), cutoff_day)
+
+
+def card_period(close, cutoff_day):
+    previous = cutoff_in_month(close.replace(day=1) - timedelta(days=1), cutoff_day)
+    return previous + timedelta(days=1), close
+
+
+def card_cycle_totals(rows, start, end):
+    totals = dict.fromkeys(('previous', 'purchase', 'charge', 'opening', 'credit'), Decimal('0'))
+    detail = []
+    for row in rows:
+        day, kind, amount = row['day'], row['kind'], row['amount']
+        if day > end:
+            continue
+        if day < start:
+            totals['previous'] += -amount if kind == 'credit' else amount
+        else:
+            totals[kind] += amount
+            detail.append(row)
+    totals['balance'] = totals['previous'] + totals['purchase'] + totals['charge'] + totals['opening'] - totals['credit']
+    return totals, sorted(detail, key=lambda row: row['day'], reverse=True)
+
+
+CARD_ENTRY_LABELS = {'purchase': 'Compra', 'credit': 'Pago o crédito', 'charge': 'Cargo adicional', 'opening': 'Saldo anterior'}
+
+
+class CardEntriesRepository:
+    def __init__(self, repo):
+        self.repo = repo
+
+    async def list(self, cards):
+        if not cards:
+            return []
+        headers = await self.repo.headers()
+        ids = ','.join(str(c['id']) for c in cards)
+        return await list_pages(self.repo.http, self.repo.base + 'goal_card_entries?select=id,card_id,kind,amount,occurred_on,note&order=occurred_on.desc,id.desc&card_id=in.(' + ids + ')', headers)
+
+    async def write(self, card_id, entry_id, method, payload=None):
+        headers = await self.repo.headers()
+        headers.update({'Content-Type': 'application/json', 'Prefer': 'return=representation'})
+        base = self.repo.base + 'goal_card_entries'
+        path = base + '?id=eq.' + entry_id + '&card_id=eq.' + card_id
+        if method == 'POST':
+            # Retry an ambiguous response with the same ID, without overwriting any existing row.
+            try:
+                return await self.repo.http.request(base, 'POST', headers, dict(payload, id=entry_id, card_id=card_id))
+            except RequestError as exc:
+                if exc.code != '23505':
+                    raise
+                found = await self.repo.http.request(path, headers=headers)
+                if (found and all(found[0].get(k) == v for k, v in payload.items() if k != 'amount')
+                        and Decimal(str(found[0]['amount'])) == Decimal(payload['amount'])):
+                    return found
+                raise
+        return await self.repo.http.request(path, method, headers, payload)
+
+
 class MovementRepository:
     def __init__(self, http, config, auth):
         self.http, self.auth = http, auth
@@ -280,8 +356,8 @@ class MovementRepository:
 
     async def list(self, dashboard_id=None):
         scope = 'eq.' + str(dashboard_id) if dashboard_id else 'is.null'
-        path = 'movements?select=*&dashboard_id=' + scope + '&order=occurred_on.desc,created_at.desc'
-        return await self.http.request(self.base + path, headers=await self.headers())
+        path = 'movements?select=*&dashboard_id=' + scope + '&order=occurred_on.desc,created_at.desc,id.desc'
+        return await list_pages(self.http, self.base + path, await self.headers())
 
     async def rpc(self, name, args):
         headers = await self.headers()
@@ -614,6 +690,15 @@ class Application:
         self.dashboards = DashboardRepository(http, config, self.auth)
         self.notifications = MovementNotifications(self.dashboards)
         self.planning = PlanningRepository(http, config, self.auth)
+        self.card_entries_repo = CardEntriesRepository(self.repo)
+        self.card_entries = []
+        self.card_entries_scope = None
+        self.card_cycle_scope = None
+        self.card_cycle_active = ''
+        self.card_cycle_selected = ''
+        self.card_entry_edit = None
+        self.card_entry_intent = None
+        self.card_entry_busy = False
         self.cards = []
         self.cards_scope = None
         self.card_edit_id = None
@@ -669,6 +754,11 @@ class Application:
             ('credit-card-form', 'submit', self.save_card),
             ('credit-card-cancel', 'click', self.cancel_card),
             ('credit-cards-list', 'click', self.edit_card),
+            ('card-cycle-card', 'change', self.change_cycle_card),
+            ('card-cycle-period', 'change', self.change_cycle_period),
+            ('card-entry-form', 'submit', self.save_card_entry),
+            ('card-entry-cancel', 'click', self.cancel_card_entry),
+            ('card-cycle-rows', 'click', self.card_entry_action),
             ('notification-widget', 'toggle', self.notifications.toggle),
             ('notification-more', 'click', self.notifications.older),
             ('notification-list', 'click', self.notifications.open),
@@ -802,6 +892,13 @@ class Application:
         self.goals_scope = None
         self.reset_goal_form()
         self.reset_card_form()
+        self.card_entries = []
+        self.card_entries_scope = None
+        self.card_cycle_scope = None
+        self.card_cycle_active = ''
+        self.card_cycle_selected = ''
+        self.reset_card_entry()
+        self.render_card_cycles()
         self.quick_card_pending = None
         self.authenticated(False)
         notice('Sesión cerrada.')
@@ -907,16 +1004,18 @@ class Application:
             self.cards = []
             self.cards_scope = None
             self.sync_card_expense()
-        movements, goals, settings, cards = await asyncio.gather(
+        movements, goals, settings, card_data = await asyncio.gather(
             self.repo.list(did),
             self.planning.request('financial_goals', did),
             self.planning.request('budget_settings', did),
-            self.fetch_cards(did),
+            self.fetch_card_data(did),
         )
         if element('dashboard').value != did or self.auth.scope != scope:
             return
+        cards, entries = card_data
         self.movements = movements
         self.cards, self.cards_scope = cards or [], did if cards is not None else None
+        self.card_entries, self.card_entries_scope = entries or [], did if entries is not None else None
         self.populate_movement_cards()
         self.goals, self.goals_scope = goals, did
         self.populate_category_filter()
@@ -924,6 +1023,14 @@ class Application:
         values = self.settings or DEFAULT_PERCENTS
         for key in PERCENT_KEYS: element('pct-' + key).value = str(values[key])
         await self.render(None)
+    async def fetch_card_data(self, did):
+        cards = await self.fetch_cards(did)
+        try:
+            entries = await self.card_entries_repo.list(cards) if cards is not None else None
+        except RequestError:
+            entries = None
+        return cards, entries
+
     async def fetch_cards(self, did):
         try:
             return await self.planning.request('credit_cards', did)
@@ -993,6 +1100,182 @@ class Application:
                         f' de ${Decimal(str(c["credit_limit"])):,.2f}</small></div>{action}</li>')
         empty = 'No pudimos cargar las tarjetas. Recarga el espacio para reintentar.' if not ready else 'Todavía no hay tarjetas en este espacio.'
         element('credit-cards-list').innerHTML = ''.join(rows) if rows else f'<li>{empty}</li>'
+
+    def reset_card_entry(self):
+        self.card_entry_edit = None
+        self.card_entry_intent = None
+        element('card-entry-form').reset()
+        today = date.today().isoformat()
+        element('card-entry-date').value = today
+        element('card-entry-date').max = today
+        element('card-entry-save').textContent = 'Registrar en tarjeta'
+        show('card-entry-cancel', False)
+        self.entry_message('card-entry-status', '')
+
+    async def cancel_card_entry(self, event):
+        if not self.card_entry_busy:
+            self.reset_card_entry()
+            element('card-entry-kind').focus()
+
+    async def change_cycle_card(self, event):
+        self.card_cycle_active = str(element('card-cycle-card').value)
+        self.card_cycle_selected = ''
+        self.reset_card_entry()
+        self.render_card_cycles()
+
+    async def change_cycle_period(self, event):
+        self.card_cycle_selected = str(element('card-cycle-period').value)
+        self.render_card_cycles()
+
+    def render_card_cycles(self):
+        did = str(element('dashboard').value)
+        if self.card_cycle_scope != did:
+            self.card_cycle_scope, self.card_cycle_active, self.card_cycle_selected = did, '', ''
+            self.reset_card_entry()
+            element('card-entry-panel').open = False
+        cards = sorted(self.cards, key=lambda row: row['name'].casefold()) if self.cards_scope == did else []
+        show('card-cycle-content', bool(cards))
+        show('card-cycle-empty', not cards)
+        element('card-cycle-empty').textContent = (
+            'Agrega una tarjeta para ver sus ciclos.' if self.cards_scope == did else 'Tarjetas no disponibles.')
+        if not cards:
+            return
+        selected = next((c for c in cards if c['id'] == self.card_cycle_active), cards[0])
+        cid, cutoff = selected['id'], int(selected['cutoff_day'])
+        if cid != self.card_cycle_active:
+            self.card_cycle_active, self.card_cycle_selected = cid, ''
+            self.reset_card_entry()
+        card_select = element('card-cycle-card')
+        card_select.innerHTML = ''.join(f'<option value="{escape(c["id"], quote=True)}">{escape(c["name"])}</option>' for c in cards)
+        card_select.value = cid
+
+        today = date.today()
+        current = cutoff_for_day(today, cutoff)
+        ledger_ready = self.card_entries_scope == did
+        editable = ledger_ready and self.can_edit_cards()
+        purchases = [dict(kind='purchase', day=date.fromisoformat(m['occurred_on']),
+                          amount=Decimal(str(m['amount'])), note=m['description'])
+                     for m in self.movements if m.get('card_id') == cid and movement_kind(m) == 'gasto']
+        entries = [dict(id=e['id'], kind=e['kind'], day=date.fromisoformat(e['occurred_on']),
+                        amount=Decimal(str(e['amount'])), note=e.get('note') or '')
+                   for e in self.card_entries if e['card_id'] == cid] if ledger_ready else []
+        rows = purchases + entries
+        history = {current}
+        past = current
+        for _ in range(12):
+            past = cutoff_in_month(past.replace(day=1) - timedelta(days=1), cutoff)
+            history.add(past)
+        history.update(cutoff_for_day(row['day'], cutoff) for row in rows if row['day'] <= today)
+        by_value = {close.isoformat(): close for close in sorted(history, reverse=True)}
+        close = by_value.get(self.card_cycle_selected, current)
+        self.card_cycle_selected = close.isoformat() if close != current else ''
+        selector = element('card-cycle-period')
+        selector.innerHTML = ''.join(
+            f'<option value="{key}">{"Actual · " if target == current else ""}Corte {target:%d/%m/%Y}</option>'
+            for key, target in by_value.items())
+        selector.value = close.isoformat()
+        start, end = card_period(close, cutoff)
+        totals, detail = card_cycle_totals(rows, start, min(end, today))
+        element('card-cycle-dates').textContent = f'{start:%d/%m/%Y} al {end:%d/%m/%Y}'
+        metrics = [('Compras del ciclo', 'purchase'), ('Saldo de ciclos previos', 'previous'),
+                   ('Otros cargos y saldo inicial', 'adjustments'), ('Pagos y créditos del ciclo', 'credit'),
+                   ('Saldo actual estimado' if close == current else 'Saldo estimado al corte', 'balance')]
+        totals['adjustments'] = totals['charge'] + totals['opening']
+        def money(value, credit=False):
+            return f'{"−" if value < 0 or credit and value else ""}${abs(value):,.2f}'
+        element('card-cycle-totals').innerHTML = ''.join(
+            f'<div><dt>{label}</dt><dd>{money(totals[key], key == "credit") if ledger_ready or key == "purchase" else "—"}</dd></div>'
+            for label, key in metrics)
+        element('card-cycle-note').textContent = (
+            'Estimado con los registros de Goal, no consultado al banco. No repitas un saldo anterior ya registrado.'
+            if ledger_ready else 'No se cargaron los pagos y ajustes. Las compras se muestran, pero aún no se puede calcular el saldo.')
+        html = []
+        for row in detail:
+            note = ' · ' + escape(row['note']) if row['note'] else ''
+            actions = ''
+            if editable and row.get('id'):
+                rid = escape(row['id'], quote=True)
+                actions = (f'<div class="goal-actions"><button type="button" class="outline" data-entry-edit="{rid}">Editar</button>'
+                           f'<button type="button" class="outline" data-entry-delete="{rid}">Eliminar</button></div>')
+            html.append(f'<li><div><strong>{CARD_ENTRY_LABELS[row["kind"]]}{note}</strong>'
+                        f'<small>{row["day"]:%d/%m/%Y} · {money(row["amount"], row["kind"] == "credit")}</small></div>{actions}</li>')
+        element('card-cycle-rows').innerHTML = ''.join(html) or '<li>No hay movimientos registrados en este ciclo.</li>'
+        show('card-entry-panel', editable)
+
+    async def card_entry_action(self, event):
+        button = event.target.closest('[data-entry-edit], [data-entry-delete]')
+        if not button or self.card_entry_busy or not self.can_edit_cards():
+            return
+        edit = button.getAttribute('data-entry-edit')
+        rid = str(edit or button.getAttribute('data-entry-delete'))
+        row = next((r for r in self.card_entries if r['id'] == rid and r['card_id'] == self.card_cycle_active), None)
+        if not row:
+            return
+        if edit:
+            self.reset_card_entry()
+            self.card_entry_edit = rid
+            for name, key in (('kind', 'kind'), ('date', 'occurred_on'), ('amount', 'amount'), ('note', 'note')):
+                element('card-entry-' + name).value = str(row.get(key) or '')
+            element('card-entry-panel').open = True
+            element('card-entry-save').textContent = 'Guardar ajuste'
+            show('card-entry-cancel')
+            element('card-entry-kind').focus()
+        elif window.confirm('¿Eliminar este registro de la tarjeta? El saldo se volverá a calcular.'):
+            await self.write_card_entry('DELETE', rid)
+
+    async def save_card_entry(self, event):
+        if self.card_entry_busy or not self.can_edit_cards():
+            return
+        kind = str(element('card-entry-kind').value)
+        day = date.fromisoformat(str(element('card-entry-date').value))
+        amount = Decimal(str(element('card-entry-amount').value))
+        if (kind not in ('credit', 'charge', 'opening') or not date(1900, 1, 1) <= day <= date.today()
+                or not 0 < amount <= Decimal('999999999999.99') or amount != amount.quantize(Decimal('.01'))):
+            self.entry_message('card-entry-status', 'Revisa la fecha y el monto antes de guardar.', 'error')
+            return
+        payload = {'kind': kind, 'occurred_on': day.isoformat(), 'amount': format(amount, '.2f'),
+                   'note': str(element('card-entry-note').value).strip()}
+        if self.card_entry_edit:
+            await self.write_card_entry('PATCH', self.card_entry_edit, payload)
+            return
+        intent = (self.card_cycle_active, payload)
+        if not self.card_entry_intent or self.card_entry_intent[0] != intent:
+            self.card_entry_intent = intent, str(uuid4())
+        await self.write_card_entry('POST', self.card_entry_intent[1], payload)
+
+    async def write_card_entry(self, method, rid, payload=None):
+        did, cid, account = str(element('dashboard').value), self.card_cycle_active, self.auth.scope
+        if self.card_entry_busy or not cid or self.card_entries_scope != did:
+            return
+        self.card_entry_busy = True
+        controls = ['card-cycle-card', 'card-cycle-period', 'card-entry-save', 'card-entry-cancel',
+                    'card-entry-kind', 'card-entry-date', 'card-entry-amount', 'card-entry-note']
+        def current():
+            return str(element('dashboard').value) == did and self.auth.scope == account and self.card_cycle_active == cid
+        for control in controls:
+            element(control).disabled = True
+        self.entry_message('card-entry-status', 'Guardando…')
+        try:
+            result = await self.card_entries_repo.write(cid, rid, method, payload)
+            if not result and method != 'DELETE':
+                raise RequestError('No se pudo confirmar el registro.')
+            if current():
+                self.card_entries = [e for e in self.card_entries if e['id'] != rid] + ([] if method == 'DELETE' else result)
+                if payload:
+                    card = next(c for c in self.cards if c['id'] == cid)
+                    close = cutoff_for_day(date.fromisoformat(payload['occurred_on']), int(card['cutoff_day']))
+                    self.card_cycle_selected = close.isoformat()
+                self.reset_card_entry()
+                self.render_card_cycles()
+                element('card-cycle-detail').open = True
+                self.entry_message('card-entry-status', 'Registro eliminado.' if method == 'DELETE' else 'Registro guardado.')
+        except RequestError as exc:
+            if current():
+                self.entry_message('card-entry-status', str(exc), 'error')
+        finally:
+            self.card_entry_busy = False
+            for control in controls:
+                element(control).disabled = False
 
     def reset_card_form(self):
         self.card_edit_id = None
@@ -1113,6 +1396,7 @@ class Application:
             element(name + '-chart-value').textContent = f'${value:,.2f}'
         element('comparison-chart').setAttribute('aria-label', f'Ingresos ${income:,.2f}; gastos ${expenses:,.2f}')
         self.render_cards(selected)
+        self.render_card_cycles()
         self.render_budget(selected)
         goals_month = month or date.today().isoformat()[:7]
         self.render_goals([m for m in selected if m['occurred_on'][:7] == goals_month], goals_month)
