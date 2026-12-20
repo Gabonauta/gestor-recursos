@@ -159,3 +159,16 @@ header{display:block;margin-bottom:32px}
 .budget-open span{color:#355e45;padding-inline-start:3px}
 .budget-open:focus-visible{outline:2px solid #315a46;outline-offset:3px}
 #movements-title{scroll-margin-block-start:24px}
+
+.card-cycles{margin:1rem 0 1.5rem}
+.card-cycles>.hidden,.card-cycles .hidden{display:none}
+.card-cycle-dates{margin-top:.8rem;font-weight:650}
+.card-cycle-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 160px),1fr));gap:.65rem;margin:1rem 0}
+.card-cycle-totals>div{min-width:0;background:#f1f5f2;border:1px solid #dce8e0;border-radius:12px;padding:.75rem;color:#224739}
+.card-cycle-totals>div:last-child{background:#224739;color:#fff}
+.card-cycle-totals dt{font-size:.82rem;font-weight:650}
+.card-cycle-totals dd{margin:.3rem 0 0;font-size:1.14rem;font-weight:750;overflow-wrap:anywhere}
+.card-cycle-detail{border-top:1px solid #dce8e0;padding:.8rem 0}
+.card-cycle-detail>summary{cursor:pointer;font-weight:700;padding:.25rem 0}
+.card-cycle-detail .credit-cards-list li{flex-wrap:wrap}
+.card-cycle-detail strong{overflow-wrap:anywhere}
